@@ -1,0 +1,24 @@
+[package]
+name = "fuji-ffi"
+description = "UniFFI surface over fuji-core for the native Android (Kotlin/Compose) app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "fuji_ffi"
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/uniffi_bindgen.rs"
+
+[dependencies]
+async-trait.workspace = true
+fuji-core = { path = "../fuji-core" }
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uniffi = { version = "0.28", features = ["cli", "tokio"] }
+uuid.workspace = true

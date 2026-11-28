@@ -1,0 +1,12 @@
+name: Fuji Bridge
+repository: https://github.com/Th0rgal/fuji-bridge
+description: Fast, local-first photo transfer for Fujifilm X-series cameras over USB-C, BLE wake, and Wi-Fi, with JPEG+RAF support and MakerNote recipes.
+homepage: https://github.com/Th0rgal/fuji-bridge
+license: MIT
+tags:
+  - photography
+  - fujifilm
+  - camera
+  - usb
+assets:
+  - android/app/build/outputs/apk/release/fuji-bridge-v2-arm64.apk

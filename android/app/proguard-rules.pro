@@ -1,0 +1,4 @@
+-keep class uniffi.fuji_ffi.** { *; }
+-keep class com.sun.jna.** { *; }
+-dontwarn java.awt.**
+-dontwarn javax.swing.**
