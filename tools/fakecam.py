@@ -47,10 +47,17 @@ class Card:
                 with open(os.path.join(args.photos, name), "rb") as f:
                     self.frames.append((index, name.upper(), f.read()))
         else:
+            handle = 1
             for index in range(1, args.count + 1):
                 size = args.size + index * 137_000
                 body = b"\xff\xd8\xff\xe0" + os.urandom(size - 6) + b"\xff\xd9"
-                self.frames.append((index, "DSCF%04d.JPG" % (4400 + index), body))
+                self.frames.append((handle, "DSCF%04d.JPG" % (4400 + index), body))
+                handle += 1
+                if args.pairs:
+                    raf_size = max(512_000, size // 2)
+                    raf = b"FUJIFILMCCD-RAW " + os.urandom(raf_size - 16)
+                    self.frames.append((handle, "DSCF%04d.RAF" % (4400 + index), raf))
+                    handle += 1
 
     def get(self, handle):
         for frame in self.frames:
@@ -214,6 +221,7 @@ def main():
     parser.add_argument("--flaky", action="store_true", help="first init gets Init Fail")
     parser.add_argument("--lie", action="store_true", help="report 100 KB until D227 = 1")
     parser.add_argument("--stall", type=float, default=0, help="go silent this many seconds mid-file once, then drop")
+    parser.add_argument("--pairs", action="store_true", help="also generate a paired .RAF alongside each synthetic .JPG")
     parser.add_argument("--dump", help="write the served frames here, to diff against what the app saved")
     args = parser.parse_args()
 
