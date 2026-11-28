@@ -1,0 +1,9 @@
+# turbo-lean configuration for FujiDesktop (pure lean-ui client)
+
+[audit_spec]
+policy = "default"
+reject_conjunct_tautologies = true
+reject_definitional_lowering_tautology = true
+reject_identity_stubs = true
+reject_unused_param_defs = true
+reject_size_only_parsers = true

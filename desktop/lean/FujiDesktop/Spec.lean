@@ -1,0 +1,110 @@
+import FujiDesktop.Theme
+import FujiDesktop.State
+import FujiDesktop.GridLayout
+/-!
+# FujiDesktop.Spec — Kernel-checked UI contracts (`0 sorryAx`, `0 native_decide`)
+
+Spec Card:
+- Intent: Guarantee zoom clamping, modal `Esc` confinement, justified-row bounds/non-overlap,
+  and subset preservation for library filters (`rawOnly`, `unarchivedB2`).
+- Proved: `clampRowHeight_bounds`, `reduce_zoom_bounds`, `escape_closes_palette_first`,
+  `filterTiles_subset`, `layoutRow_within_bounds`, `layoutRow_non_overlapping`.
+- Unchecked / TCB: Daemon JSON-RPC transport and OS Wayland/Vulkan presentation.
+-/
+namespace FujiDesktop.Spec
+
+theorem clampRowHeight_bounds (h : Nat) :
+    minRowHeightPx ≤ clampRowHeight h ∧ clampRowHeight h ≤ maxRowHeightPx := by
+  unfold clampRowHeight minRowHeightPx maxRowHeightPx
+  split
+  · omega
+  · split <;> omega
+
+theorem reduce_zoom_bounds (s : FujiState) (delta : Int) :
+    minRowHeightPx ≤ (reduce s (.zoomBy delta)).rowHeightPx ∧
+    (reduce s (.zoomBy delta)).rowHeightPx ≤ maxRowHeightPx := by
+  simp only [reduce]
+  exact clampRowHeight_bounds _
+
+theorem escape_closes_palette_first (s : FujiState) (h : s.paletteOpen = true) :
+    (reduce s .escape).paletteOpen = false ∧
+    (reduce s .escape).viewerTileId = s.viewerTileId ∧
+    (reduce s .escape).selectedIds = s.selectedIds := by
+  simp [reduce, h]
+
+theorem escape_closes_viewer_when_palette_closed (s : FujiState)
+    (hp : s.paletteOpen = false) (hv : s.viewerTileId.isSome = true) :
+    (reduce s .escape).viewerTileId = none ∧
+    (reduce s .escape).selectedIds = s.selectedIds := by
+  simp [reduce, hp, hv]
+
+theorem filterTiles_subset (flt : LibraryFilter) (tiles : List PhotoTile) (t : PhotoTile)
+    (hmem : t ∈ filterTiles flt tiles) : t ∈ tiles := by
+  cases flt with
+  | all => exact hmem
+  | rawOnly =>
+    simp [filterTiles] at hmem
+    exact hmem.1
+  | unarchivedB2 =>
+    simp [filterTiles] at hmem
+    exact hmem.1
+
+private theorem layoutRow_go_bounds (tiles : List PhotoTile) (y targetH gap containerW cursorX : Nat) :
+    ∀ p ∈ layoutRow.go y targetH gap containerW tiles cursorX,
+      cursorX ≤ p.x ∧ p.x + p.w ≤ containerW ∧ 1 ≤ p.w ∧ 1 ≤ p.h := by
+  induction tiles generalizing cursorX with
+  | nil =>
+    intro p hp
+    simp [layoutRow.go] at hp
+  | cons t ts ih =>
+    intro p hp
+    unfold layoutRow.go at hp
+    split at hp
+    · simp at hp
+    · dsimp only at hp
+      split at hp
+      · simp at hp
+      · rename_i hlt hw
+        simp only [beq_iff_eq] at hw
+        simp only [List.mem_cons] at hp
+        rcases hp with rfl | htail
+        · dsimp only
+          refine ⟨Nat.le_refl _, ?_, ?_, ?_⟩ <;> omega
+        · have hrec := ih (cursorX + min (scaledTileWidth t targetH containerW) (containerW - cursorX) + gap) p htail
+          refine ⟨?_, hrec.2.1, hrec.2.2.1, hrec.2.2.2⟩
+          omega
+
+theorem layoutRow_within_bounds (tiles : List PhotoTile) (y targetH gap containerW : Nat) :
+    ∀ p ∈ layoutRow tiles y targetH gap containerW,
+      p.x + p.w ≤ containerW ∧ 1 ≤ p.w ∧ 1 ≤ p.h := by
+  intro p hp
+  have h := layoutRow_go_bounds tiles y targetH gap containerW 0 p hp
+  exact ⟨h.2.1, h.2.2.1, h.2.2.2⟩
+
+private theorem layoutRow_go_ordered (tiles : List PhotoTile) (y targetH gap containerW cursorX : Nat) :
+    (layoutRow.go y targetH gap containerW tiles cursorX).Pairwise (fun a b => a.x + a.w + gap ≤ b.x) := by
+  induction tiles generalizing cursorX with
+  | nil => simp [layoutRow.go]
+  | cons t ts ih =>
+    unfold layoutRow.go
+    split
+    · exact List.Pairwise.nil
+    · dsimp only
+      split
+      · exact List.Pairwise.nil
+      · refine List.Pairwise.cons ?_ (ih _)
+        intro b hb
+        have h := layoutRow_go_bounds ts y targetH gap containerW _ b hb
+        exact h.1
+
+theorem layoutRow_non_overlapping (tiles : List PhotoTile) (y targetH gap containerW : Nat) :
+    (layoutRow tiles y targetH gap containerW).Pairwise (fun a b => a.x + a.w ≤ b.x) := by
+  refine (layoutRow_go_ordered tiles y targetH gap containerW 0).imp ?_
+  intro a b hab
+  omega
+
+/-- Negative mutant witness: an unclamped zoom `h + 1000` violates `<= maxRowHeightPx`. -/
+theorem mutant_unclamped_zoom_violates_bound :
+    ∃ h : Nat, h + 1000 > maxRowHeightPx := ⟨0, by decide⟩
+
+end FujiDesktop.Spec
