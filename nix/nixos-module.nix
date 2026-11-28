@@ -34,7 +34,7 @@ in
       SUBSYSTEM=="usb", ATTR{idVendor}=="04cb", TAG+="uaccess"${lib.optionalString cfg.preventGvfsClaim '', ENV{ID_GPHOTO2}="0", ENV{GPHOTO2_DRIVER}=""''}
     '';
 
-    security.polkit.extraRules = lib.mkIf cfg.allowTempWifiProfiles ''
+    security.polkit.extraConfig = lib.mkIf cfg.allowTempWifiProfiles ''
       polkit.addRule(function(action, subject) {
         if ((action.id == "org.freedesktop.NetworkManager.network-control" ||
              action.id == "org.freedesktop.NetworkManager.settings.modify.system" ||

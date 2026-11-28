@@ -1,13 +1,13 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use fuji_core::{
-    ByteLink, CardPhoto, DeviceInfo, Diagnostics, Fuji, ImportFormat, ImportSize, Importer,
-    LiveProgress, LiveSession, PtpCamera, RunControl, RunOptions, SessionLog, TcpLink, Transport,
-    UsbLink, group_card_photos, group_local_files,
+    ByteLink, CardPhoto, DeviceInfo, Diagnostics, Fuji, FujiWake, ImportFormat, ImportSize,
+    Importer, LiveProgress, LiveSession, PtpCamera, RecipeReader, RunControl, RunOptions,
+    SessionLog, TcpLink, Transport, UsbLink, group_card_photos, group_local_files,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -15,10 +15,11 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Mutex;
 
 use crate::b2::{B2Archiver, PhotoIndex};
-use crate::ble_linux::{BleCameraInfo, scan_ble_cameras};
+use crate::ble_linux::{BleCameraInfo, LinuxBluezGatt, scan_ble_cameras};
 use crate::config::Config;
-use crate::thumbs::ThumbStore;
-use crate::usb_linux::{UsbCameraInfo, LinuxUsbCamera, list_usb_cameras};
+use crate::thumbs::{DecodedImage, ThumbStore};
+use crate::usb_linux::{LinuxUsbCamera, UsbCameraInfo, list_usb_cameras};
+use crate::wifi_linux::LinuxWifiManager;
 
 #[derive(Debug, Deserialize)]
 pub struct RpcRequest {
@@ -129,13 +130,16 @@ impl FujiDaemon {
         let res = match req.method.as_str() {
             "ping" => Ok(serde_json::json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") })),
             "status" => self.rpc_status().await,
-            "library" => self.rpc_library(),
+            "library" => self.rpc_library(&req.params),
             "recipes" => self.rpc_recipes(),
             "browse" => self.rpc_transfer(req.params, true).await,
             "import" => self.rpc_transfer(req.params, false).await,
             "delete" => self.rpc_delete(req.params).await,
             "archive_b2" => self.rpc_archive_b2(req.params),
             "decode_thumb" => self.rpc_decode_thumb(req.params),
+            "inspect" => self.rpc_inspect(req.params),
+            "diagnostics" => self.rpc_diagnostics().await,
+            "backups" => self.rpc_backups(),
             "stop" => self.rpc_stop().await,
             "disconnect" => self.rpc_disconnect().await,
             other => Err(format!("unknown method: {other}")),
@@ -172,19 +176,124 @@ impl FujiDaemon {
         serde_json::to_value(snap).map_err(|e| e.to_string())
     }
 
-    fn rpc_library(&self) -> Result<serde_json::Value, String> {
+    fn rpc_library(&self, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let limit = params
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize)
+            .unwrap_or(usize::MAX);
+        let with_thumbs = params
+            .get("with_thumbs")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let max_edge = params
+            .get("max_edge")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(320) as u32;
+
         let index = PhotoIndex::open(&self.config.cache_dir).map_err(|e| e.to_string())?;
         let indexed = index
             .scan_directory(&self.config.photos_dir)
             .map_err(|e| e.to_string())?;
         let paths: Vec<_> = indexed.iter().map(|i| i.path.clone()).collect();
-        let pairs = group_local_files(&paths);
+        let mut pairs = group_local_files(&paths);
+        // Sort newest-first by stem (DSCFxxxx descending)
+        pairs.sort_by(|a, b| b.stem.cmp(&a.stem));
+        let total_pairs = pairs.len();
+        if pairs.len() > limit {
+            pairs.truncate(limit);
+        }
+
+        let by_name: HashMap<&str, &crate::b2::IndexedPhoto> =
+            indexed.iter().map(|i| (i.name.as_str(), i)).collect();
+
+        // Parallel thumbnail decoding on multi-core CPU (cached on disk -> instant on repeat).
+        let mut thumbs: HashMap<String, DecodedImage> = HashMap::new();
+        if with_thumbs {
+            let store = ThumbStore::new(&self.config.cache_dir);
+            let sources: Vec<(String, std::path::PathBuf)> = pairs
+                .iter()
+                .filter_map(|p| {
+                    let src = p.jpeg_path.as_ref().or(p.raw_path.as_ref())?;
+                    Some((p.stem.clone(), src.clone()))
+                })
+                .collect();
+            let results: Vec<(String, Option<DecodedImage>)> = std::thread::scope(|s| {
+                let workers = std::thread::available_parallelism()
+                    .map(|n| n.get().min(8))
+                    .unwrap_or(4);
+                let chunk_size = (sources.len() / workers).max(1);
+                let mut handles = Vec::new();
+                for chunk in sources.chunks(chunk_size) {
+                    let store_ref = &store;
+                    handles.push(s.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|(stem, path)| {
+                                (stem.clone(), store_ref.decode_to_rgba(path, max_edge).ok())
+                            })
+                            .collect::<Vec<_>>()
+                    }));
+                }
+                let mut all = Vec::with_capacity(sources.len());
+                for h in handles {
+                    if let Ok(mut part) = h.join() {
+                        all.append(&mut part);
+                    }
+                }
+                all
+            });
+            for (stem, dec) in results {
+                if let Some(d) = dec {
+                    thumbs.insert(stem, d);
+                }
+            }
+        }
+
+        let enriched_pairs: Vec<serde_json::Value> = pairs
+            .iter()
+            .map(|p| {
+                let meta = p
+                    .jpeg_name
+                    .as_deref()
+                    .and_then(|n| by_name.get(n))
+                    .or_else(|| p.raw_name.as_deref().and_then(|n| by_name.get(n)));
+                let thumb = thumbs.get(&p.stem);
+                let size_bytes: u64 = p
+                    .jpeg_name
+                    .as_deref()
+                    .and_then(|n| by_name.get(n))
+                    .map(|m| m.size)
+                    .unwrap_or(0)
+                    + p.raw_name
+                        .as_deref()
+                        .and_then(|n| by_name.get(n))
+                        .map(|m| m.size)
+                        .unwrap_or(0);
+                serde_json::json!({
+                    "stem": p.stem,
+                    "has_jpeg": p.has_jpeg(),
+                    "has_raw": p.has_raw(),
+                    "jpeg_name": p.jpeg_name,
+                    "raw_name": p.raw_name,
+                    "jpeg_path": p.jpeg_path,
+                    "raw_path": p.raw_path,
+                    "size_bytes": size_bytes,
+                    "archived_b2": meta.map(|m| m.archived_b2).unwrap_or(false),
+                    "recipe_film": meta.and_then(|m| m.recipe_film.clone()),
+                    "thumb": thumb,
+                })
+            })
+            .collect();
+
         let archived_count = indexed.iter().filter(|i| i.archived_b2).count();
         serde_json::to_value(serde_json::json!({
             "photos_dir": self.config.photos_dir,
             "total_files": indexed.len(),
+            "total_pairs": total_pairs,
             "archived_b2": archived_count,
             "pairs": pairs,
+            "items": enriched_pairs,
             "files": indexed,
         }))
         .map_err(|e| e.to_string())
@@ -195,18 +304,124 @@ impl FujiDaemon {
         let groups = index
             .recipe_groups(&self.config.photos_dir)
             .map_err(|e| e.to_string())?;
+        let store = ThumbStore::new(&self.config.cache_dir);
         let items: Vec<_> = groups
             .into_iter()
             .map(|(recipe, count, sample)| {
+                let sample_path = self.config.photos_dir.join(&sample);
+                let thumb = store.decode_to_rgba(&sample_path, 240).ok();
                 serde_json::json!({
                     "signature": recipe.signature(),
                     "recipe": recipe,
                     "count": count,
                     "sample": sample,
+                    "thumb": thumb,
                 })
             })
             .collect();
         Ok(serde_json::json!({ "groups": items }))
+    }
+
+    fn rpc_inspect(&self, params: serde_json::Value) -> Result<serde_json::Value, String> {
+        let path_str = params
+            .get("path")
+            .and_then(|v| v.as_str())
+            .ok_or("missing path")?;
+        let max_edge = params
+            .get("max_edge")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1400) as u32;
+        let path = Path::new(path_str);
+        let store = ThumbStore::new(&self.config.cache_dir);
+        let decoded = store.decode_to_rgba(path, max_edge)?;
+        let (recipe, shot) = RecipeReader::read_file(path);
+        let recipe_rows: Vec<(String, String)> = recipe
+            .as_ref()
+            .map(|r| {
+                r.rows()
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let exif_rows: Vec<(String, String)> = shot
+            .rows()
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        Ok(serde_json::json!({
+            "image": decoded,
+            "recipe_rows": recipe_rows,
+            "exif_rows": exif_rows,
+        }))
+    }
+
+    async fn rpc_diagnostics(&self) -> Result<serde_json::Value, String> {
+        let mut lines = Vec::new();
+        let usb = list_usb_cameras();
+        lines.push(format!("Photos dir : {}", self.config.photos_dir.display()));
+        lines.push(format!(
+            "B2 remote  : {}",
+            self.config.b2_remote.as_deref().unwrap_or("(disabled)")
+        ));
+        lines.push(format!("Socket     : {}", self.config.socket_path.display()));
+        lines.push(format!("USB cameras: {}", usb.len()));
+        for c in &usb {
+            lines.push(format!(
+                "USB OK     : {} (VID {:04x} PID {:04x}, bus {} addr {})",
+                c.product, c.vendor_id, c.product_id, c.bus_id, c.address
+            ));
+        }
+        match scan_ble_cameras(Duration::from_millis(800)).await {
+            Ok(ble) => {
+                lines.push(format!("BLE cameras: {}", ble.len()));
+                for b in ble {
+                    lines.push(format!(
+                        "BLE        : {} [{}] paired={} connected={}",
+                        b.name, b.address, b.paired, b.connected
+                    ));
+                }
+            }
+            Err(e) => lines.push(format!("BLE status : {e}")),
+        }
+        if let Ok(entries) = fs::read_dir(&self.config.diagnostics_dir) {
+            let mut logs: Vec<String> = entries
+                .filter_map(|e| e.ok())
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| n.ends_with(".txt") || n.ends_with(".json"))
+                .collect();
+            logs.sort();
+            logs.reverse();
+            lines.push(format!("Diagnostics reports: {}", logs.len()));
+            for name in logs.into_iter().take(8) {
+                lines.push(format!("  report   : {name}"));
+            }
+        }
+        Ok(serde_json::json!({ "lines": lines }))
+    }
+
+    fn rpc_backups(&self) -> Result<serde_json::Value, String> {
+        let mut items = Vec::new();
+        if let Ok(entries) = fs::read_dir(&self.config.backups_dir) {
+            for e in entries.flatten() {
+                let path = e.path();
+                if path.is_file() {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+                    items.push(serde_json::json!({
+                        "name": name,
+                        "size_bytes": size,
+                        "path": path.display().to_string(),
+                    }));
+                }
+            }
+        }
+        items.sort_by(|a, b| {
+            b.get("name")
+                .and_then(|v| v.as_str())
+                .cmp(&a.get("name").and_then(|v| v.as_str()))
+        });
+        Ok(serde_json::json!({ "backups": items }))
     }
 
     async fn rpc_transfer(
@@ -214,9 +429,14 @@ impl FujiDaemon {
         params: serde_json::Value,
         preview_only: bool,
     ) -> Result<serde_json::Value, String> {
-        let transport = match params.get("transport").and_then(|v| v.as_str()) {
-            Some("usb") => Transport::Usb,
-            Some("wifi") => Transport::Wifi,
+        let raw_transport = params
+            .get("transport")
+            .and_then(|v| v.as_str())
+            .unwrap_or("auto");
+        let use_ble_wifi = raw_transport == "ble-wifi" || raw_transport == "ble_wifi";
+        let transport = match raw_transport {
+            "usb" => Transport::Usb,
+            "wifi" | "ble-wifi" | "ble_wifi" => Transport::Wifi,
             _ => {
                 if !list_usb_cameras().is_empty() {
                     Transport::Usb
@@ -239,9 +459,9 @@ impl FujiDaemon {
             .and_then(|v| v.as_u64())
             .map(|n| n as usize);
         let format = match params.get("format").and_then(|v| v.as_str()) {
-            Some("jpg_only") => ImportFormat::JpgOnly,
-            Some("raw_only") => ImportFormat::RawOnly,
-            Some("jpg_and_raw") => ImportFormat::JpgAndRaw,
+            Some("jpg_only") | Some("jpg") => ImportFormat::JpgOnly,
+            Some("raw_only") | Some("raw") => ImportFormat::RawOnly,
+            Some("jpg_and_raw") | Some("jpg-raw") => ImportFormat::JpgAndRaw,
             _ => {
                 if transport == Transport::Usb {
                     self.config.default_usb_format
@@ -262,13 +482,15 @@ impl FujiDaemon {
                 return Err("a camera operation is already in progress".into());
             }
             st.busy = true;
-            st.phase = if preview_only {
+            st.phase = if use_ble_wifi {
+                "Waking camera via BLE".into()
+            } else if preview_only {
                 "Reading the card".into()
             } else {
                 "Importing".into()
             };
             st.control = Some(control.clone());
-            let reuse = if transport == Transport::Wifi {
+            let reuse = if transport == Transport::Wifi && !use_ble_wifi {
                 st.live_session.take()
             } else {
                 None
@@ -276,16 +498,57 @@ impl FujiDaemon {
             (st.usb.clone(), reuse)
         };
 
+        // Optional BLE wake -> NetworkManager Wi-Fi join
+        let mut wifi_mgr: Option<LinuxWifiManager> = None;
+        let mut ble_guard: Option<LinuxBluezGatt> = None;
+        let mut bound_iface: Option<String> = None;
+        if use_ble_wifi {
+            let ble_res: Result<(), String> = async {
+                let ble = scan_ble_cameras(Duration::from_secs(4))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let cam = ble.first().ok_or("No Fujifilm camera advertising over BLE")?;
+                let gatt = LinuxBluezGatt::connect(&cam.object_path, Duration::from_secs(15))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let token = cam.advert.as_ref().and_then(|a| a.token.as_deref());
+                let wifi = FujiWake::run(&gatt, token, |_, _| {})
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let mut mgr = LinuxWifiManager::new(self.config.wifi_interface.as_deref())
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let iface = mgr
+                    .join_camera(&wifi.ssid, &wifi.password)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                bound_iface = Some(iface);
+                wifi_mgr = Some(mgr);
+                ble_guard = Some(gatt);
+                Ok(())
+            }
+            .await;
+            if let Err(e) = ble_res {
+                let mut st = self.state.lock().await;
+                st.busy = false;
+                st.phase = "Idle".into();
+                st.control = None;
+                return Err(e);
+            }
+        }
+
         let link: Arc<dyn ByteLink> = if let Some(ref live) = reuse {
             live.link.clone()
         } else if transport == Transport::Usb {
             Arc::new(UsbLink::new(usb, Duration::from_secs(20)))
         } else {
-            let bind_iface = if host == Fuji::CAMERA_HOST {
-                self.config.wifi_interface.clone()
-            } else {
-                None
-            };
+            let bind_iface = bound_iface.or_else(|| {
+                if host == Fuji::CAMERA_HOST {
+                    self.config.wifi_interface.clone()
+                } else {
+                    None
+                }
+            });
             Arc::new(
                 TcpLink::new(&host, port)
                     .with_bind_interface(bind_iface)
@@ -335,7 +598,7 @@ impl FujiDaemon {
             transfer_timeout: Some(Duration::from_secs(30)),
             size: ImportSize::Original,
             format,
-            keep_open: transport == Transport::Wifi,
+            keep_open: transport == Transport::Wifi && !use_ble_wifi,
             reuse,
             control,
             ..Default::default()
@@ -343,6 +606,13 @@ impl FujiDaemon {
 
         let (result, live) = Importer::session(link, opts, Arc::new(move |l| log_cb.append(l))).await;
         log.close();
+
+        if let Some(g) = ble_guard {
+            g.disconnect().await;
+        }
+        if let Some(mut mgr) = wifi_mgr {
+            mgr.restore().await;
+        }
 
         let report = Diagnostics::build(
             &log,
@@ -358,6 +628,22 @@ impl FujiDaemon {
         let _ = Diagnostics::save(&self.config.diagnostics_dir, &report);
 
         let collected = previews.lock().unwrap().clone();
+        let mut card_thumbs: HashMap<u32, DecodedImage> = HashMap::new();
+        if preview_only {
+            let store = ThumbStore::new(&self.config.cache_dir);
+            for p in &collected {
+                if !p.thumb.is_empty()
+                    && let Ok(dec) = store.decode_bytes_to_rgba(
+                        &format!("card_{}_{}", p.handle, p.name),
+                        &p.thumb,
+                        p.orientation,
+                        320,
+                    )
+                {
+                    card_thumbs.insert(p.handle, dec);
+                }
+            }
+        }
         let pairs = if preview_only {
             Some(group_card_photos(&collected))
         } else {
@@ -381,6 +667,7 @@ impl FujiDaemon {
             "report_stamp": report.stamp,
             "average_mbps": report.average_mbps,
             "pairs": pairs,
+            "thumbs": card_thumbs,
         }))
         .map_err(|e| e.to_string())
     }

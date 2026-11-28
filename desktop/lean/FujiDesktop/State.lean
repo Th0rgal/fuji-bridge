@@ -44,12 +44,40 @@ structure PhotoTile where
   hasRaw : Bool
   archivedB2 : Bool
   recipeFilm : String := ""
+  recipeText : String := ""
+  exifText : String := ""
+  filePath : String := ""
+  rawPath : String := ""
+  thumbPath : String := ""
+  thumbW : Nat := 0
+  thumbH : Nat := 0
+  texId : Option Nat := none
+  sizeBytes : Nat := 0
+  captured : String := ""
+  handle : Nat := 0
   deriving DecidableEq, Repr, Inhabited
 
 def PhotoTile.badge (t : PhotoTile) : String :=
   if t.hasJpeg && t.hasRaw then "J+R"
   else if t.hasRaw then "RAW"
   else ""
+
+structure RecipeGroup where
+  film : String
+  signature : String
+  count : Nat
+  sampleStem : String
+  thumbPath : String := ""
+  thumbW : Nat := 0
+  thumbH : Nat := 0
+  texId : Option Nat := none
+  deriving DecidableEq, Repr, Inhabited
+
+structure BackupEntry where
+  name : String
+  sizeBytes : Nat
+  path : String
+  deriving DecidableEq, Repr, Inhabited
 
 structure CameraCardState where
   cameraName : String := "No camera"
@@ -65,7 +93,7 @@ structure CameraCardState where
 structure FujiState where
   theme : ThemeMode := .dark
   page : AppPage := .photos
-  tab : GalleryTab := .camera
+  tab : GalleryTab := .imported
   format : ImportFormat := .jpgAndRaw
   filter : LibraryFilter := .all
   sidebarOpen : Bool := true
@@ -78,6 +106,23 @@ structure FujiState where
   cameraTiles : List PhotoTile := []
   importedTiles : List PhotoTile := []
   selectedIds : List Nat := []
+  -- Live daemon & hardware telemetry
+  daemonOnline : Bool := false
+  photosDir : String := ""
+  b2Remote : String := ""
+  archivedCount : Nat := 0
+  totalFiles : Nat := 0
+  usbCameraName : String := ""
+  bleCameraName : String := ""
+  bleCameraAddr : String := ""
+  statusMessage : String := "Starting Fuji Bridge..."
+  recipes : List RecipeGroup := []
+  backups : List BackupEntry := []
+  diagLines : List String := []
+  scrollYSub : Nat := 0
+  viewerTexId : Option Nat := none
+  viewerRecipeRows : List (String × String) := []
+  viewerExifRows : List (String × String) := []
   deriving DecidableEq, Repr, Inhabited
 
 def minRowHeightPx : Nat := 80
@@ -100,6 +145,12 @@ def filterTiles (flt : LibraryFilter) (tiles : List PhotoTile) : List PhotoTile 
   | .rawOnly => tiles.filter (·.hasRaw)
   | .unarchivedB2 => tiles.filter (fun t => !t.archivedB2)
 
+def activeTiles (s : FujiState) : List PhotoTile :=
+  let base := match s.tab with
+    | .camera => s.cameraTiles
+    | .imported => s.importedTiles
+  filterTiles s.filter base
+
 inductive UiEvent where
   | switchPage (p : AppPage)
   | switchTab (t : GalleryTab)
@@ -112,6 +163,7 @@ inductive UiEvent where
   | toggleSelect (id : Nat)
   | clearSelection
   | openViewer (id : Nat)
+  | stepViewer (delta : Int)
   | toggleInspector
   | zoomBy (delta : Int)
   | escape
@@ -119,10 +171,10 @@ inductive UiEvent where
 
 def reduce (s : FujiState) (ev : UiEvent) : FujiState :=
   match ev with
-  | .switchPage p => { s with page := p, paletteOpen := false }
-  | .switchTab t => { s with tab := t, selectedIds := [] }
+  | .switchPage p => { s with page := p, paletteOpen := false, scrollYSub := 0 }
+  | .switchTab t => { s with tab := t, selectedIds := [], scrollYSub := 0 }
   | .setFormat f => { s with format := f }
-  | .setFilter f => { s with filter := f }
+  | .setFilter f => { s with filter := f, scrollYSub := 0 }
   | .toggleTheme =>
     { s with theme := match s.theme with | .dark => .light | .light => .dark }
   | .toggleSidebar => { s with sidebarOpen := !s.sidebarOpen }
@@ -130,7 +182,30 @@ def reduce (s : FujiState) (ev : UiEvent) : FujiState :=
   | .setPaletteQuery q => { s with paletteQuery := q }
   | .toggleSelect id => { s with selectedIds := toggleId s.selectedIds id }
   | .clearSelection => { s with selectedIds := [] }
-  | .openViewer id => { s with viewerTileId := some id, paletteOpen := false }
+  | .openViewer id => { s with viewerTileId := some id, paletteOpen := false, viewerTexId := none }
+  | .stepViewer delta =>
+    match s.viewerTileId with
+    | none => s
+    | some cur =>
+      let tiles := activeTiles s
+      let rec idxOf (xs : List PhotoTile) (i : Nat) : Option Nat :=
+        match xs with
+        | [] => none
+        | x :: rest => if x.id == cur then some i else idxOf rest (i + 1)
+      match idxOf tiles 0 with
+      | none => s
+      | some idx =>
+        if tiles.isEmpty then s
+        else
+          let n := tiles.length
+          let nextIdx :=
+            if delta < 0 then
+              if idx == 0 then n - 1 else idx - 1
+            else
+              (idx + 1) % n
+          match tiles[nextIdx]? with
+          | some next => { s with viewerTileId := some next.id, viewerTexId := none }
+          | none => s
   | .toggleInspector => { s with inspectorOpen := !s.inspectorOpen }
   | .zoomBy delta =>
     let next : Int := Int.ofNat s.rowHeightPx + delta
@@ -138,7 +213,7 @@ def reduce (s : FujiState) (ev : UiEvent) : FujiState :=
     { s with rowHeightPx := clampRowHeight clampedNat }
   | .escape =>
     if s.paletteOpen then { s with paletteOpen := false, paletteQuery := "" }
-    else if s.viewerTileId.isSome then { s with viewerTileId := none }
+    else if s.viewerTileId.isSome then { s with viewerTileId := none, viewerTexId := none }
     else { s with selectedIds := [] }
 
 end FujiDesktop

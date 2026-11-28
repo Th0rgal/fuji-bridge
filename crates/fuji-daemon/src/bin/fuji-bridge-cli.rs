@@ -13,8 +13,11 @@ use fuji_core::{
 use fuji_daemon::Config;
 use fuji_daemon::b2::{B2Archiver, PhotoIndex};
 use fuji_daemon::ble_linux::{LinuxBluezGatt, scan_ble_cameras};
+use fuji_daemon::server::{FujiDaemon, RpcRequest};
 use fuji_daemon::usb_linux::{LinuxUsbCamera, list_usb_cameras};
 use fuji_daemon::wifi_linux::LinuxWifiManager;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
 
 #[derive(Copy, Clone, ValueEnum)]
 enum CliTransport {
@@ -55,7 +58,45 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum UiCmd {
+    Status,
+    Library {
+        #[arg(long, default_value_t = 72)]
+        limit: usize,
+    },
+    Recipes,
+    Browse {
+        #[arg(long, default_value = "auto")]
+        transport: String,
+        #[arg(long, default_value_t = 48)]
+        latest: usize,
+    },
+    Import {
+        #[arg(long, default_value = "auto")]
+        transport: String,
+        #[arg(long, default_value = "jpg-raw")]
+        format: String,
+        #[arg(long)]
+        latest: Option<usize>,
+    },
+    Inspect {
+        #[arg(long)]
+        path: String,
+        #[arg(long, default_value_t = 1400)]
+        max_edge: u32,
+    },
+    Diagnostics,
+    Backups,
+    Stop,
+}
+
+#[derive(Subcommand)]
 enum Cmd {
+    /// Compact TSV bridge for the pure Lean 4 `FujiDesktop` GUI (speaks to `fuji-bridged`).
+    Ui {
+        #[command(subcommand)]
+        action: UiCmd,
+    },
     /// Inspect USB/BLE camera presence, NetworkManager Wi-Fi, and local library stats.
     Doctor,
     /// List photos on the camera card without copying them.
@@ -101,6 +142,380 @@ enum Cmd {
     Compare,
 }
 
+fn sanitize(s: &str) -> String {
+    s.replace(['\t', '\r', '\n'], " ")
+}
+
+async fn call_daemon_or_local(
+    cfg: &Config,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    if let Ok(mut stream) = UnixStream::connect(&cfg.socket_path).await {
+        let mut req = serde_json::to_string(&serde_json::json!({
+            "id": 1,
+            "method": method,
+            "params": params,
+        }))
+        .map_err(|e| e.to_string())?;
+        req.push('\n');
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut line = String::new();
+        BufReader::new(stream)
+            .read_line(&mut line)
+            .await
+            .map_err(|e| e.to_string())?;
+        let v: serde_json::Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+        if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+            return Err(err.to_string());
+        }
+        return v
+            .get("result")
+            .cloned()
+            .ok_or_else(|| "empty RPC result".to_string());
+    }
+
+    // Direct in-process fallback when `fuji-bridged` isn't running yet.
+    let daemon = FujiDaemon::new(cfg.clone());
+    let resp = daemon
+        .dispatch(RpcRequest {
+            id: serde_json::json!(1),
+            method: method.to_string(),
+            params,
+        })
+        .await;
+    if let Some(err) = resp.error {
+        Err(err)
+    } else {
+        resp.result.ok_or_else(|| "empty local result".to_string())
+    }
+}
+
+async fn handle_ui(action: UiCmd, cfg: &Config) -> Result<(), Box<dyn std::error::Error>> {
+    match action {
+        UiCmd::Status => {
+            let v = call_daemon_or_local(cfg, "status", serde_json::json!({})).await?;
+            let busy = v.get("busy").and_then(|x| x.as_bool()).unwrap_or(false);
+            let phase = v.get("phase").and_then(|x| x.as_str()).unwrap_or("Idle");
+            let conn = v.get("connected").and_then(|x| x.as_bool()).unwrap_or(false);
+            let batt = v
+                .get("battery")
+                .and_then(|x| x.as_f64())
+                .map(|b| format!("{}", (b * 100.0).round() as u64))
+                .unwrap_or_default();
+            let usb_name = v
+                .get("usb_cameras")
+                .and_then(|x| x.as_array())
+                .and_then(|a| a.first())
+                .and_then(|c| c.get("product"))
+                .and_then(|s| s.as_str())
+                .unwrap_or("");
+            let ble_first = v
+                .get("ble_cameras")
+                .and_then(|x| x.as_array())
+                .and_then(|a| a.first());
+            let ble_name = ble_first
+                .and_then(|c| c.get("name"))
+                .and_then(|s| s.as_str())
+                .unwrap_or("");
+            let ble_addr = ble_first
+                .and_then(|c| c.get("address"))
+                .and_then(|s| s.as_str())
+                .unwrap_or("");
+            let photos_dir = v.get("photos_dir").and_then(|x| x.as_str()).unwrap_or("");
+            let b2_remote = v.get("b2_remote").and_then(|x| x.as_str()).unwrap_or("");
+            let speed_x10 = v
+                .get("progress")
+                .and_then(|p| p.get("bytes_per_second"))
+                .and_then(|x| x.as_f64())
+                .map(|bps| ((bps / 1_048_576.0) * 10.0).round() as u64)
+                .unwrap_or(0);
+            let done_cnt = v
+                .get("progress")
+                .and_then(|p| p.get("index"))
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+            let total_cnt = v
+                .get("progress")
+                .and_then(|p| p.get("count"))
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+            println!("busy\t{}", if busy { 1 } else { 0 });
+            println!("phase\t{}", sanitize(phase));
+            println!("connected\t{}", if conn { 1 } else { 0 });
+            println!("battery\t{batt}");
+            println!("usb_name\t{}", sanitize(usb_name));
+            println!("ble_name\t{}", sanitize(ble_name));
+            println!("ble_addr\t{}", sanitize(ble_addr));
+            println!("photos_dir\t{}", sanitize(photos_dir));
+            println!("b2_remote\t{}", sanitize(b2_remote));
+            println!("speed_mbps_x10\t{speed_x10}");
+            println!("done_count\t{done_cnt}");
+            println!("total_count\t{total_cnt}");
+        }
+        UiCmd::Library { limit } => {
+            let v = call_daemon_or_local(
+                cfg,
+                "library",
+                serde_json::json!({ "limit": limit, "with_thumbs": true, "max_edge": 320 }),
+            )
+            .await?;
+            println!(
+                "META\tphotos_dir\t{}",
+                sanitize(v.get("photos_dir").and_then(|x| x.as_str()).unwrap_or(""))
+            );
+            println!(
+                "META\ttotal_files\t{}",
+                v.get("total_files").and_then(|x| x.as_u64()).unwrap_or(0)
+            );
+            println!(
+                "META\tarchived_b2\t{}",
+                v.get("archived_b2").and_then(|x| x.as_u64()).unwrap_or(0)
+            );
+            if let Some(items) = v.get("items").and_then(|x| x.as_array()) {
+                for (idx, it) in items.iter().enumerate() {
+                    let stem = it.get("stem").and_then(|x| x.as_str()).unwrap_or("");
+                    let has_jpg = it.get("has_jpeg").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let has_raw = it.get("has_raw").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let arch = it.get("archived_b2").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let film = it.get("recipe_film").and_then(|x| x.as_str()).unwrap_or("");
+                    let sz = it.get("size_bytes").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let fpath = it
+                        .get("jpeg_path")
+                        .and_then(|x| x.as_str())
+                        .or_else(|| it.get("raw_path").and_then(|x| x.as_str()))
+                        .unwrap_or("");
+                    let rpath = it.get("raw_path").and_then(|x| x.as_str()).unwrap_or("");
+                    let thumb = it.get("thumb");
+                    let tpath = thumb
+                        .and_then(|t| t.get("rgba_path"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("");
+                    let tw = thumb.and_then(|t| t.get("width")).and_then(|x| x.as_u64()).unwrap_or(0);
+                    let th = thumb.and_then(|t| t.get("height")).and_then(|x| x.as_u64()).unwrap_or(0);
+                    let w = if tw > 0 { tw } else { 6000 };
+                    let h = if th > 0 { th } else { 4000 };
+                    println!(
+                        "TILE\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t\t{}\t{}\t{}\t{}\t{}\t0",
+                        idx + 1,
+                        sanitize(stem),
+                        w,
+                        h,
+                        if has_jpg { 1 } else { 0 },
+                        if has_raw { 1 } else { 0 },
+                        if arch { 1 } else { 0 },
+                        sanitize(film),
+                        sz,
+                        sanitize(fpath),
+                        sanitize(rpath),
+                        sanitize(tpath),
+                        tw,
+                        th
+                    );
+                }
+            }
+        }
+        UiCmd::Recipes => {
+            let v = call_daemon_or_local(cfg, "recipes", serde_json::json!({})).await?;
+            if let Some(groups) = v.get("groups").and_then(|x| x.as_array()) {
+                for g in groups {
+                    let film = g
+                        .get("recipe")
+                        .and_then(|r| r.get("film"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("Unknown");
+                    let cnt = g.get("count").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let sample = g.get("sample").and_then(|x| x.as_str()).unwrap_or("");
+                    let sig = g.get("signature").and_then(|x| x.as_str()).unwrap_or("");
+                    let thumb = g.get("thumb");
+                    let tpath = thumb
+                        .and_then(|t| t.get("rgba_path"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("");
+                    let tw = thumb.and_then(|t| t.get("width")).and_then(|x| x.as_u64()).unwrap_or(0);
+                    let th = thumb.and_then(|t| t.get("height")).and_then(|x| x.as_u64()).unwrap_or(0);
+                    println!(
+                        "RECIPE\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                        sanitize(film),
+                        cnt,
+                        sanitize(sample),
+                        sanitize(sig),
+                        sanitize(tpath),
+                        tw,
+                        th
+                    );
+                }
+            }
+        }
+        UiCmd::Browse { transport, latest } => {
+            let v = call_daemon_or_local(
+                cfg,
+                "browse",
+                serde_json::json!({ "transport": transport, "latest": latest }),
+            )
+            .await?;
+            let ok = v
+                .get("result")
+                .and_then(|r| r.get("ok"))
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let summary = v
+                .get("result")
+                .and_then(|r| r.get("summary"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("Browse complete");
+            if !ok {
+                return Err(summary.into());
+            }
+            println!("SUMMARY\t{}", sanitize(summary));
+            let thumbs = v.get("thumbs").and_then(|x| x.as_object());
+            if let Some(pairs) = v.get("pairs").and_then(|x| x.as_array()) {
+                for (idx, p) in pairs.iter().enumerate() {
+                    let stem = p.get("stem").and_then(|x| x.as_str()).unwrap_or("");
+                    let jh = p.get("jpeg_handle").and_then(|x| x.as_u64());
+                    let rh = p.get("raw_handle").and_then(|x| x.as_u64());
+                    let has_jpg = jh.is_some();
+                    let has_raw = rh.is_some();
+                    let handle = jh.or(rh).unwrap_or(0);
+                    let sz = p.get("jpeg_bytes").and_then(|x| x.as_u64()).unwrap_or(0)
+                        + p.get("raw_bytes").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let cap = p.get("captured").and_then(|x| x.as_str()).unwrap_or("");
+                    let thumb = thumbs.and_then(|m| {
+                        jh.and_then(|h| m.get(&h.to_string()))
+                            .or_else(|| rh.and_then(|h| m.get(&h.to_string())))
+                    });
+                    let tpath = thumb
+                        .and_then(|t| t.get("rgba_path"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("");
+                    let tw = thumb.and_then(|t| t.get("width")).and_then(|x| x.as_u64()).unwrap_or(0);
+                    let th = thumb.and_then(|t| t.get("height")).and_then(|x| x.as_u64()).unwrap_or(0);
+                    let w = if tw > 0 { tw } else { 6000 };
+                    let h = if th > 0 { th } else { 4000 };
+                    println!(
+                        "TILE\t{}\t{}\t{}\t{}\t{}\t{}\t0\t\t{}\t{}\t\t\t{}\t{}\t{}\t{}",
+                        idx + 1,
+                        sanitize(stem),
+                        w,
+                        h,
+                        if has_jpg { 1 } else { 0 },
+                        if has_raw { 1 } else { 0 },
+                        sz,
+                        sanitize(cap),
+                        sanitize(tpath),
+                        tw,
+                        th,
+                        handle
+                    );
+                }
+            }
+        }
+        UiCmd::Import {
+            transport,
+            format,
+            latest,
+        } => {
+            let v = call_daemon_or_local(
+                cfg,
+                "import",
+                serde_json::json!({
+                    "transport": transport,
+                    "format": format,
+                    "latest": latest,
+                }),
+            )
+            .await?;
+            let ok = v
+                .get("result")
+                .and_then(|r| r.get("ok"))
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let summary = v
+                .get("result")
+                .and_then(|r| r.get("summary"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("Import complete");
+            if !ok {
+                return Err(summary.into());
+            }
+            println!("{summary}");
+        }
+        UiCmd::Inspect { path, max_edge } => {
+            let v = call_daemon_or_local(
+                cfg,
+                "inspect",
+                serde_json::json!({ "path": path, "max_edge": max_edge }),
+            )
+            .await?;
+            if let Some(im) = v.get("image") {
+                println!(
+                    "IMAGE\t{}\t{}\t{}",
+                    sanitize(im.get("rgba_path").and_then(|x| x.as_str()).unwrap_or("")),
+                    im.get("width").and_then(|x| x.as_u64()).unwrap_or(0),
+                    im.get("height").and_then(|x| x.as_u64()).unwrap_or(0)
+                );
+            }
+            if let Some(rows) = v.get("recipe_rows").and_then(|x| x.as_array()) {
+                for r in rows {
+                    if let Some(pair) = r.as_array()
+                        && pair.len() >= 2
+                    {
+                        println!(
+                            "RECIPE_ROW\t{}\t{}",
+                            sanitize(pair[0].as_str().unwrap_or("")),
+                            sanitize(pair[1].as_str().unwrap_or(""))
+                        );
+                    }
+                }
+            }
+            if let Some(rows) = v.get("exif_rows").and_then(|x| x.as_array()) {
+                for r in rows {
+                    if let Some(pair) = r.as_array()
+                        && pair.len() >= 2
+                    {
+                        println!(
+                            "EXIF_ROW\t{}\t{}",
+                            sanitize(pair[0].as_str().unwrap_or("")),
+                            sanitize(pair[1].as_str().unwrap_or(""))
+                        );
+                    }
+                }
+            }
+        }
+        UiCmd::Diagnostics => {
+            let v = call_daemon_or_local(cfg, "diagnostics", serde_json::json!({})).await?;
+            if let Some(lines) = v.get("lines").and_then(|x| x.as_array()) {
+                for l in lines {
+                    if let Some(s) = l.as_str() {
+                        println!("{s}");
+                    }
+                }
+            }
+        }
+        UiCmd::Backups => {
+            let v = call_daemon_or_local(cfg, "backups", serde_json::json!({})).await?;
+            if let Some(items) = v.get("backups").and_then(|x| x.as_array()) {
+                for it in items {
+                    println!(
+                        "BACKUP\t{}\t{}\t{}",
+                        sanitize(it.get("name").and_then(|x| x.as_str()).unwrap_or("")),
+                        it.get("size_bytes").and_then(|x| x.as_u64()).unwrap_or(0),
+                        sanitize(it.get("path").and_then(|x| x.as_str()).unwrap_or(""))
+                    );
+                }
+            }
+        }
+        UiCmd::Stop => {
+            let _ = call_daemon_or_local(cfg, "stop", serde_json::json!({})).await;
+            println!("stopped");
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
@@ -110,6 +525,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     match cli.cmd {
+        Cmd::Ui { action } => handle_ui(action, &cfg).await?,
         Cmd::Doctor => {
             let usb = list_usb_cameras();
             println!("Photos dir : {}", cfg.photos_dir.display());

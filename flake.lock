@@ -1,0 +1,44 @@
+{
+  "nodes": {
+    "lean-ui": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1794559110,
+        "narHash": "sha256-uAzCielyUbzePfaSwqIHkHtVPBIV9Sy76NurbvpSDWM=",
+        "owner": "Th0rgal",
+        "repo": "lean-ui",
+        "rev": "d0b44c5fd49db05449d8d33f6020b1fa4869a57c",
+        "type": "github"
+      },
+      "original": {
+        "owner": "Th0rgal",
+        "repo": "lean-ui",
+        "type": "github"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1795761588,
+        "narHash": "sha256-lyvlcjA/bJySrgwKiEoIYFNkDJM6aOck6/9gGRm9He4=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "78cc855faf4382e44b781c23bf9f456b924ef0e2",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "lean-ui": "lean-ui",
+        "nixpkgs": "nixpkgs"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

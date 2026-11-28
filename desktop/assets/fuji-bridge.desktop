@@ -1,9 +1,11 @@
 [Desktop Entry]
 Type=Application
 Name=Fuji Bridge
+GenericName=Fujifilm Photo Importer
 Comment=Local-first Fujifilm X-series photo bridge (USB, BLE, Wi-Fi, Recipes, B2)
 Exec=fuji-bridge-desktop
 Icon=fuji-bridge
 Terminal=false
 Categories=Graphics;Photography;
+Keywords=Fujifilm;Fuji;Camera;X100VI;Photos;Import;RAW;Recipes;
 StartupWMClass=fuji-bridge

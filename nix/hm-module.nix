@@ -60,7 +60,11 @@ in
         After = [ "graphical-session.target" ];
       };
       Service = {
-        ExecStart = "${cfg.package}/bin/fuji-bridged";
+        ExecStart = "${cfg.package}/bin/fuji-bridged --photos-dir ${lib.escapeShellArg cfg.photosDir}";
+        Environment =
+          [ "FUJI_BRIDGE_PHOTOS_DIR=${cfg.photosDir}" ]
+          ++ lib.optional (cfg.wifiInterface != null) "FUJI_BRIDGE_WIFI_IFACE=${cfg.wifiInterface}"
+          ++ lib.optional cfg.b2.enable "FUJI_BRIDGE_B2_REMOTE=${cfg.b2.remote}";
         Restart = "on-failure";
         RestartSec = 3;
       };

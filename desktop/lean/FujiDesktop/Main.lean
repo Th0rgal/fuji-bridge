@@ -1,20 +1,28 @@
+import LeanUI.Defs
+import LeanUI.Kernel
+import LeanUI.Text
+import LeanUI.Vulkan
+import LeanUI.Runtime
 import FujiDesktop.Theme
 import FujiDesktop.State
 import FujiDesktop.GridLayout
 import FujiDesktop.Rpc
+import FujiDesktop.Ui
 /-!
-# FujiDesktop.Main — Pure Lean 4 `lean-ui` desktop shell entrypoint
+# FujiDesktop.Main — Pure Lean 4 `lean-ui` live Wayland + Vulkan desktop application
 
 Supports:
+- Interactive live Wayland window (`--dark` / `--light`, `--no-gpu`, `--width`, `--height`):
+  connects to `fuji-bridged` via `$XDG_RUNTIME_DIR/fuji-bridged.sock`, displays real decoded
+  Fujifilm thumbnails & full-res viewer photos, scans USB-C / BLE / Wi-Fi cameras, extracts
+  MakerNote recipes, and triggers B2 archives.
 - `--self-test`: validates Orb Dark & Quiet Ink Light palettes, justified photo-grid invariants,
   format/filter state transitions, and daemon connectivity.
-- `--headless-golden <out.png>`: renders a deterministic RGBA8 PNG preview of the Orb-styled
-  split-pane shell (sidebar Camera Card + justified photo grid with `J+R`/`RAW`/`B2` badges)
-  for CI & QEMU visual verification without a live Wayland compositor.
-- Interactive mode: connects to `fuji-bridged` via UNIX socket (`$XDG_RUNTIME_DIR/fuji-bridged.sock`)
-  and drives the `lean-ui` scene graph.
+- `--headless-golden <out.png>`: renders a deterministic RGBA8 PNG preview via `LeanUI.Vulkan`.
 -/
 namespace FujiDesktop
+
+open LeanUI
 
 private def demoTiles : List PhotoTile :=
   [ { id := 101, stem := "DSCF4418", widthPx := 6000, heightPx := 4000, hasJpeg := true, hasRaw := true, archivedB2 := true, recipeFilm := "Classic Chrome" }
@@ -40,140 +48,388 @@ def initialDemoState (mode : ThemeMode) : FujiState :=
         totalCount := 4 }
     importedTiles := demoTiles }
 
-private def colorBytes (c : Color) : UInt8 × UInt8 × UInt8 × UInt8 :=
-  ( ((c >>> 24) &&& 0xFF).toUInt8
-  , ((c >>> 16) &&& 0xFF).toUInt8
-  , ((c >>> 8) &&& 0xFF).toUInt8
-  , (c &&& 0xFF).toUInt8 )
+def initialLiveState (mode : ThemeMode) : FujiState :=
+  { theme := mode
+    page := .photos
+    tab := .imported
+    format := .jpgAndRaw
+    filter := .all
+    statusMessage := "Loading library & probing camera..." }
 
-private def fillRect (buf : ByteArray) (vw vh x0 y0 w h : Nat) (c : Color) : ByteArray := Id.run do
-  let (r, g, b, a) := colorBytes c
-  let xEnd := min vw (x0 + w)
-  let yEnd := min vh (y0 + h)
-  let mut out := buf
-  for y in [y0:yEnd] do
-    for x in [x0:xEnd] do
-      let idx := (y * vw + x) * 4
-      if idx + 3 < out.size then
-        out := out.set! idx r
-        out := out.set! (idx + 1) g
-        out := out.set! (idx + 2) b
-        out := out.set! (idx + 3) a
-  return out
+/-- Pending background command emitted by UI interactions. -/
+inductive BgCommand where
+  | refreshAll
+  | scanCamera (transport : String)
+  | importCamera (transport : String) (format : ImportFormat) (latest : Option Nat)
+  | inspectPhoto (tileId : Nat) (path : String)
+  | runBackup
+  | runArchiveB2 (dryRun : Bool)
+  | runCompare
+  | runSpeedTest
+  | stopTransfer
+  deriving Repr
 
-private def crc32 (data : ByteArray) : UInt32 := Id.run do
-  let mut crc : UInt32 := 0xFFFFFFFF
-  for i in [0:data.size] do
-    crc := crc ^^^ (data.get! i).toUInt32
-    for _ in [0:8] do
-      if (crc &&& 1) != 0 then
-        crc := (crc >>> 1) ^^^ 0xEDB88320
-      else
-        crc := crc >>> 1
-  return crc ^^^ 0xFFFFFFFF
+/-- Incoming async updates delivered from background worker tasks. -/
+inductive BgUpdate where
+  | status (s : StatusData)
+  | library (l : LibraryData)
+  | recipes (rs : List RecipeGroup)
+  | backups (bs : List BackupEntry)
+  | diagnostics (lines : List String)
+  | browseDone (summary : String) (tiles : List PhotoTile)
+  | viewerLoaded (tileId : Nat) (details : ViewerDetails)
+  | message (msg : String)
+  | busyFlag (busy : Bool) (phase : String)
 
-private def adler32 (data : ByteArray) : UInt32 := Id.run do
-  let mut s1 : UInt32 := 1
-  let mut s2 : UInt32 := 0
-  for i in [0:data.size] do
-    s1 := (s1 + (data.get! i).toUInt32) % 65521
-    s2 := (s2 + s1) % 65521
-  return (s2 <<< 16) ||| s1
+private structure ImageCache where
+  pathToId : List (String × Nat) := []
+  buffers : Array Text.ImageBuffer := #[]
+  gen : Nat := 0
 
-private def pushU32BE (out : ByteArray) (v : UInt32) : ByteArray :=
-  out.push ((v >>> 24) &&& 0xFF).toUInt8
-     |>.push ((v >>> 16) &&& 0xFF).toUInt8
-     |>.push ((v >>> 8) &&& 0xFF).toUInt8
-     |>.push (v &&& 0xFF).toUInt8
+private def loadRgbaIntoCache (cacheRef : IO.Ref ImageCache) (path : String) (w h : Nat) : IO (Option Nat) := do
+  if path.isEmpty || w == 0 || h == 0 then return none
+  let c ← cacheRef.get
+  if let some (_, id) := c.pathToId.find? (fun p => p.1 == path) then
+    return some id
+  try
+    let bytes ← IO.FS.readBinFile path
+    if bytes.size < w * h * 4 then return none
+    let id := c.buffers.size
+    let nextBufs := c.buffers.push { width := w, height := h, rgba := bytes }
+    cacheRef.set { pathToId := (path, id) :: c.pathToId, buffers := nextBufs, gen := c.gen + 1 }
+    return some id
+  catch _ =>
+    return none
 
-private def appendChunk (out : ByteArray) (tag : String) (payload : ByteArray) : ByteArray :=
-  let tagBytes := tag.toUTF8
-  let crcInput := tagBytes ++ payload
-  let out1 := pushU32BE out payload.size.toUInt32
-  let out2 := out1 ++ crcInput
-  pushU32BE out2 (crc32 crcInput)
+private def attachThumbsToTiles (cacheRef : IO.Ref ImageCache) (tiles : List PhotoTile) : IO (List PhotoTile) := do
+  let mut out : Array PhotoTile := #[]
+  for t in tiles do
+    let tid ← loadRgbaIntoCache cacheRef t.thumbPath t.thumbW t.thumbH
+    out := out.push { t with texId := tid }
+  return out.toList
 
-/-- Minimal RFC 1950/1951 stored-block RGBA8 PNG encoder for `--headless-golden` parity with `lean-ui`. -/
-def encodeRGBA8PNG (w h : Nat) (rgba : ByteArray) : ByteArray := Id.run do
-  let rowBytes := w * 4
-  let mut raw := ByteArray.emptyWithCapacity (h * (rowBytes + 1))
-  for y in [0:h] do
-    raw := raw.push 0
-    let start := y * rowBytes
-    for i in [0:rowBytes] do
-      raw := raw.push (rgba.get! (start + i))
-  let mut zlib := ByteArray.emptyWithCapacity (raw.size + 64)
-  zlib := zlib.push 0x78 |>.push 0x01
-  let mut pos := 0
-  while pos < raw.size do
-    let blockLen := min 65535 (raw.size - pos)
-    let isLast : UInt8 := if pos + blockLen >= raw.size then 1 else 0
-    let len16 : UInt16 := blockLen.toUInt16
-    let nlen16 : UInt16 := len16 ^^^ 0xFFFF
-    zlib := zlib.push isLast
-      |>.push (len16 &&& 0xFF).toUInt8
-      |>.push ((len16 >>> 8) &&& 0xFF).toUInt8
-      |>.push (nlen16 &&& 0xFF).toUInt8
-      |>.push ((nlen16 >>> 8) &&& 0xFF).toUInt8
-    for i in [0:blockLen] do
-      zlib := zlib.push (raw.get! (pos + i))
-    pos := pos + blockLen
-  zlib := pushU32BE zlib (adler32 raw)
+private def attachThumbsToRecipes (cacheRef : IO.Ref ImageCache) (rs : List RecipeGroup) : IO (List RecipeGroup) := do
+  let mut out : Array RecipeGroup := #[]
+  for r in rs do
+    let tid ← loadRgbaIntoCache cacheRef r.thumbPath r.thumbW r.thumbH
+    out := out.push { r with texId := tid }
+  return out.toList
 
-  let mut ihdr := ByteArray.emptyWithCapacity 13
-  ihdr := pushU32BE ihdr w.toUInt32
-  ihdr := pushU32BE ihdr h.toUInt32
-  ihdr := ihdr.push 8 |>.push 6 |>.push 0 |>.push 0 |>.push 0
+private def pushUpdate (qRef : IO.Ref (Array BgUpdate)) (notify : IO Unit) (u : BgUpdate) : IO Unit := do
+  qRef.modify (·.push u)
+  notify
 
-  let mut png := ByteArray.mk #[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
-  png := appendChunk png "IHDR" ihdr
-  png := appendChunk png "IDAT" zlib
-  png := appendChunk png "IEND" ByteArray.empty
-  return png
+private def spawnCommand (cmd : BgCommand) (qRef : IO.Ref (Array BgUpdate))
+    (cacheRef : IO.Ref ImageCache) (notify : IO Unit) : IO Unit := do
+  let _ ← IO.asTask (prio := .dedicated) do
+    match cmd with
+    | .refreshAll =>
+      if let .ok st ← fetchStatus then
+        pushUpdate qRef notify (.status st)
+      if let .ok lib ← fetchLibrary 72 then
+        let tilesWithImg ← attachThumbsToTiles cacheRef lib.tiles
+        pushUpdate qRef notify (.library { lib with tiles := tilesWithImg })
+      if let .ok rs ← fetchRecipes then
+        let rsWithImg ← attachThumbsToRecipes cacheRef rs
+        pushUpdate qRef notify (.recipes rsWithImg)
+      if let .ok bs ← fetchBackups then
+        pushUpdate qRef notify (.backups bs)
+      if let .ok ds ← fetchDiagnostics then
+        pushUpdate qRef notify (.diagnostics ds)
+    | .scanCamera tr =>
+      pushUpdate qRef notify (.busyFlag true s!"Scanning camera ({tr})...")
+      match ← fetchBrowse tr 48 with
+      | .ok (summary, tiles) =>
+        let withImg ← attachThumbsToTiles cacheRef tiles
+        pushUpdate qRef notify (.browseDone summary withImg)
+      | .error err =>
+        pushUpdate qRef notify (.busyFlag false "Idle")
+        pushUpdate qRef notify (.message s!"Scan error: {err}")
+      if let .ok st ← fetchStatus then
+        pushUpdate qRef notify (.status st)
+    | .importCamera tr fmt latest =>
+      pushUpdate qRef notify (.busyFlag true s!"Importing ({tr})...")
+      match ← triggerImport tr fmt latest with
+      | .ok msg =>
+        pushUpdate qRef notify (.busyFlag false "Done")
+        pushUpdate qRef notify (.message msg.trimAscii.toString)
+        if let .ok lib ← fetchLibrary 72 then
+          let withImg ← attachThumbsToTiles cacheRef lib.tiles
+          pushUpdate qRef notify (.library { lib with tiles := withImg })
+        if let .ok rs ← fetchRecipes then
+          let rsWithImg ← attachThumbsToRecipes cacheRef rs
+          pushUpdate qRef notify (.recipes rsWithImg)
+      | .error err =>
+        pushUpdate qRef notify (.busyFlag false "Stopped")
+        pushUpdate qRef notify (.message s!"Import error: {err}")
+      if let .ok st ← fetchStatus then
+        pushUpdate qRef notify (.status st)
+    | .inspectPhoto tileId path =>
+      if let .ok det ← fetchPhotoDetails path 1400 then
+        let _ ← loadRgbaIntoCache cacheRef det.rgbaPath det.width det.height
+        pushUpdate qRef notify (.viewerLoaded tileId det)
+    | .runBackup =>
+      pushUpdate qRef notify (.busyFlag true "Backing up camera settings over BLE...")
+      match ← triggerDaemonAction #["backup"] with
+      | .ok msg =>
+        pushUpdate qRef notify (.busyFlag false "Backup saved")
+        pushUpdate qRef notify (.message msg.trimAscii.toString)
+        if let .ok bs ← fetchBackups then
+          pushUpdate qRef notify (.backups bs)
+      | .error err =>
+        pushUpdate qRef notify (.busyFlag false "Idle")
+        pushUpdate qRef notify (.message s!"Backup error: {err}")
+    | .runArchiveB2 dry =>
+      pushUpdate qRef notify (.busyFlag true (if dry then "Checking B2 archive (dry-run)..." else "Archiving to B2..."))
+      let args := if dry then #["archive-b2", "--dry-run"] else #["archive-b2"]
+      match ← triggerDaemonAction args with
+      | .ok msg =>
+        pushUpdate qRef notify (.busyFlag false "Idle")
+        pushUpdate qRef notify (.message msg.trimAscii.toString)
+      | .error err =>
+        pushUpdate qRef notify (.busyFlag false "Idle")
+        pushUpdate qRef notify (.message s!"B2: {err}")
+    | .runCompare =>
+      pushUpdate qRef notify (.busyFlag true "Running VirtualBody fault compare...")
+      match ← triggerDaemonAction #["compare"] with
+      | .ok msg =>
+        pushUpdate qRef notify (.busyFlag false "Idle")
+        let lines := (msg.splitOn "\n").filter (fun l => !l.trimAscii.toString.isEmpty)
+        pushUpdate qRef notify (.diagnostics ("--- VirtualBody XApp vs Bridge Compare ---" :: lines))
+        pushUpdate qRef notify (.message "VirtualBody compare finished")
+      | .error err =>
+        pushUpdate qRef notify (.busyFlag false "Idle")
+        pushUpdate qRef notify (.message s!"Compare error: {err}")
+    | .runSpeedTest =>
+      pushUpdate qRef notify (.busyFlag true "Running USB PTP speed benchmark...")
+      match ← triggerDaemonAction #["speed-test", "--transport", "usb"] with
+      | .ok msg =>
+        pushUpdate qRef notify (.busyFlag false "Idle")
+        let lines := (msg.splitOn "\n").filter (fun l => !l.trimAscii.toString.isEmpty)
+        pushUpdate qRef notify (.diagnostics ("--- USB Speed Test ---" :: lines))
+        pushUpdate qRef notify (.message "Speed test finished")
+      | .error err =>
+        pushUpdate qRef notify (.busyFlag false "Idle")
+        pushUpdate qRef notify (.message s!"Speed test error: {err}")
+    | .stopTransfer =>
+      let _ ← triggerDaemonAction #["ui", "stop"]
+      pushUpdate qRef notify (.busyFlag false "Stopped")
+      pushUpdate qRef notify (.message "Stop requested")
 
-/-- Render the Orb-styled split-pane shell (sidebar + CameraCard + justified photo grid) to RGBA8. -/
-def renderSceneRGBA (state : FujiState) (vw vh : Nat) : ByteArray := Id.run do
-  let pal := palette state.theme
-  let (r, g, b, a) := colorBytes pal.bg
-  let mut fb := ByteArray.emptyWithCapacity (vw * vh * 4)
-  for _ in [0:(vw * vh)] do
-    fb := fb.push r |>.push g |>.push b |>.push a
+private def applyUpdate (cache : ImageCache) (st : FujiState) (u : BgUpdate) : FujiState :=
+  match u with
+  | .status s =>
+    let lk : LinkKind :=
+      if !s.usbName.isEmpty then .usb
+      else if s.connected then .wifi
+      else if !s.bleName.isEmpty then .ble
+      else .none
+    { st with
+      daemonOnline := s.online
+      photosDir := if s.photosDir.isEmpty then st.photosDir else s.photosDir
+      b2Remote := s.b2Remote
+      usbCameraName := s.usbName
+      bleCameraName := s.bleName
+      bleCameraAddr := s.bleAddr
+      camera :=
+        { st.camera with
+          cameraName := if !s.usbName.isEmpty then s.usbName else if !s.bleName.isEmpty then s.bleName else "No camera"
+          link := lk
+          batteryPct := s.batteryPct
+          busy := s.busy
+          phase := s.phase
+          speedMbpsX10 := s.speedMbpsX10
+          doneCount := s.doneCount
+          totalCount := s.totalCount } }
+  | .library l =>
+    { st with
+      photosDir := if l.photosDir.isEmpty then st.photosDir else l.photosDir
+      totalFiles := l.totalFiles
+      archivedCount := l.archivedCount
+      importedTiles := l.tiles
+      statusMessage := s!"Loaded {l.tiles.length} shots from library" }
+  | .recipes rs => { st with recipes := rs }
+  | .backups bs => { st with backups := bs }
+  | .diagnostics lines => { st with diagLines := lines }
+  | .browseDone summary tiles =>
+    { st with
+      tab := .camera
+      page := .photos
+      cameraTiles := tiles
+      camera := { st.camera with busy := false, phase := "Card ready", doneCount := tiles.length, totalCount := tiles.length }
+      statusMessage := summary }
+  | .viewerLoaded tileId det =>
+    if st.viewerTileId == some tileId then
+      let tid := (cache.pathToId.find? (fun p => p.1 == det.rgbaPath)).map (·.2)
+      { st with
+        viewerTexId := tid.orElse (fun _ => st.viewerTexId)
+        viewerRecipeRows := det.recipeRows
+        viewerExifRows := det.exifRows }
+    else st
+  | .message m => { st with statusMessage := m }
+  | .busyFlag busy ph =>
+    { st with camera := { st.camera with busy := busy, phase := ph }, statusMessage := ph }
 
-  let sidebarW := if state.sidebarOpen then min 300 (vw / 3) else 0
-  if sidebarW > 0 then
-    fb := fillRect fb vw vh 0 0 sidebarW vh pal.bgSidebar
-    fb := fillRect fb vw vh sidebarW 0 1 vh pal.border
-    -- Camera Card panel
-    fb := fillRect fb vw vh 16 16 (sidebarW - 32) 152 pal.surface
-    -- Connected indicator dot
-    fb := fillRect fb vw vh 30 30 10 10 (if state.camera.link == .none then pal.fgSubtle else pal.good)
-    -- Primary action pill
-    fb := fillRect fb vw vh 28 118 (sidebarW - 56) 36 pal.fgStrong
-    -- Library & Recent imports cards
-    fb := fillRect fb vw vh 16 184 (sidebarW - 32) 86 pal.surface
-    fb := fillRect fb vw vh 16 284 (sidebarW - 32) 128 pal.surface
-    -- Footer divider
-    if vh > 120 then
-      fb := fillRect fb vw vh 0 (vh - 116) sidebarW 1 pal.border
+private structure LiveModel where
+  ui : FujiState
+  pendingCmds : List BgCommand := []
+  deriving Inhabited
 
-  -- Main gallery column header & justified photo tiles
-  let mainX := sidebarW + 1
-  let mainW := if vw > mainX + 32 then vw - mainX - 32 else 0
-  if mainW > 0 then
-    fb := fillRect fb vw vh mainX 48 (vw - mainX) 1 pal.border
-    let visible := filterTiles state.filter state.importedTiles
-    let placed := layoutJustifiedGrid visible state.rowHeightPx 8 mainW
-    for tile in placed do
-      let tx := mainX + 16 + tile.x
-      let ty := 64 + tile.y
-      fb := fillRect fb vw vh tx ty tile.w tile.h pal.surfaceElevated
-      -- Highlight badge corner for J+R / RAW / B2 status
-      if let some tileInfo := visible.find? (fun p => p.id == tile.id) then
-        if tileInfo.hasRaw then
-          fb := fillRect fb vw vh (tx + 6) (ty + 6) 28 14 pal.accent
-        if tileInfo.archivedB2 then
-          fb := fillRect fb vw vh (tx + tile.w - 20) (ty + 6) 14 14 pal.good
-  return fb
+private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (ev : Event) : LiveModel × Damage :=
+  let vp := rt.viewportDeviceRect
+  let st := m.ui
+  let withCmd (nextUi : FujiState) (c : BgCommand) : LiveModel × Damage :=
+    ({ ui := nextUi, pendingCmds := m.pendingCmds ++ [c] }, some vp)
+  let onlyUi (nextUi : FujiState) (d : Damage := some vp) : LiveModel × Damage :=
+    ({ m with ui := nextUi }, d)
+  let openTile (s : FujiState) (tileId : Nat) : LiveModel × Damage :=
+    let s1 := reduce s (.openViewer tileId)
+    let s2 := { s1 with viewerRecipeRows := [], viewerExifRows := [] }
+    match (activeTiles s2).find? (fun t => t.id == tileId) with
+    | some t =>
+      if !t.filePath.isEmpty then withCmd s2 (.inspectPhoto tileId t.filePath)
+      else onlyUi s2
+    | none => onlyUi s2
+
+  match ev with
+  | .activate eid =>
+    if eid == Ui.idTabCamera then
+      onlyUi (reduce st (.switchTab .camera))
+    else if eid == Ui.idTabImported then
+      onlyUi (reduce st (.switchTab .imported))
+    else if eid == Ui.idFilterAll then
+      onlyUi (reduce st (.setFilter .all))
+    else if eid == Ui.idFilterRaw then
+      onlyUi (reduce st (.setFilter .rawOnly))
+    else if eid == Ui.idFilterUnarch then
+      onlyUi (reduce st (.setFilter .unarchivedB2))
+    else if eid == Ui.idFmtJpg then
+      onlyUi (reduce st (.setFormat .jpgOnly))
+    else if eid == Ui.idFmtJpgRaw then
+      onlyUi (reduce st (.setFormat .jpgAndRaw))
+    else if eid == Ui.idFmtRaw then
+      onlyUi (reduce st (.setFormat .rawOnly))
+    else if eid == Ui.idBtnTheme then
+      onlyUi (reduce st .toggleTheme)
+    else if eid == Ui.idBtnZoomIn then
+      onlyUi (reduce st (.zoomBy 30))
+    else if eid == Ui.idBtnZoomOut then
+      onlyUi (reduce st (.zoomBy (-30)))
+    else if eid == Ui.idBtnPalette then
+      onlyUi (reduce st .openPalette)
+    else if eid == Ui.idPaletteBackdrop then
+      onlyUi (reduce st .escape)
+    else if eid == Ui.idNavPhotos then
+      onlyUi (reduce st (.switchPage .photos))
+    else if eid == Ui.idNavRecipes then
+      onlyUi (reduce st (.switchPage .recipes))
+    else if eid == Ui.idNavBackup then
+      onlyUi (reduce st (.switchPage .backup))
+    else if eid == Ui.idNavDiagnostics then
+      onlyUi (reduce st (.switchPage .diagnostics))
+    else if eid == Ui.idBtnScanUsb then
+      withCmd { st with statusMessage := "Scanning camera over USB..." } (.scanCamera "usb")
+    else if eid == Ui.idBtnBleWifi then
+      withCmd { st with statusMessage := "Waking camera over BLE -> Wi-Fi..." } (.scanCamera "ble-wifi")
+    else if eid == Ui.idBtnImport then
+      withCmd { st with statusMessage := "Starting import..." } (.importCamera "auto" st.format (some 25))
+    else if eid == Ui.idBtnStop then
+      withCmd st .stopTransfer
+    else if eid == Ui.idBtnArchiveB2 then
+      withCmd st (.runArchiveB2 true)
+    else if eid == Ui.idBtnRefresh then
+      withCmd { st with statusMessage := "Refreshing..." } .refreshAll
+    else if eid == Ui.idBtnBackupRun then
+      withCmd st .runBackup
+    else if eid == Ui.idBtnCompareRun then
+      withCmd st .runCompare
+    else if eid == Ui.idBtnSpeedTest then
+      withCmd st .runSpeedTest
+    else if eid == Ui.idViewerClose then
+      onlyUi (reduce st .escape)
+    else if eid == Ui.idViewerInspector then
+      onlyUi (reduce st .toggleInspector)
+    else if eid == Ui.idViewerPrev then
+      let s1 := reduce st (.stepViewer (-1))
+      match s1.viewerTileId with
+      | some id => openTile s1 id
+      | none => onlyUi s1
+    else if eid == Ui.idViewerNext then
+      let s1 := reduce st (.stepViewer 1)
+      match s1.viewerTileId with
+      | some id => openTile s1 id
+      | none => onlyUi s1
+    else if eid >= Ui.idTileBase then
+      let tileId := eid - Ui.idTileBase
+      openTile st tileId
+    else if eid >= Ui.idPaletteActionBase && eid < Ui.idPaletteActionBase + 20 then
+      let idx := eid - Ui.idPaletteActionBase
+      let st0 := { st with paletteOpen := false }
+      match idx with
+      | 0 => withCmd st0 (.scanCamera "usb")
+      | 1 => withCmd st0 (.importCamera "auto" st.format (some 25))
+      | 2 => withCmd st0 (.importCamera "auto" st.format none)
+      | 3 => withCmd st0 (.scanCamera "ble-wifi")
+      | 4 => onlyUi (reduce st0 (.switchTab .camera))
+      | 5 => onlyUi (reduce st0 (.switchTab .imported))
+      | 6 => onlyUi (reduce st0 .toggleTheme)
+      | 7 => onlyUi (reduce st0 (.switchPage .recipes))
+      | 8 => onlyUi (reduce st0 (.switchPage .backup))
+      | 9 => onlyUi (reduce st0 (.switchPage .diagnostics))
+      | 10 => withCmd st0 (.runArchiveB2 true)
+      | 11 => withCmd st0 .refreshAll
+      | _ => onlyUi st0
+    else
+      (m, none)
+  | .scroll _ _ _ dy =>
+    if st.viewerTileId.isSome || st.paletteOpen then (m, none)
+    else
+      let limit := (rt.scrollRegions.find? (·.id == Ui.idGridScroll)).map (·.limitY) |>.getD 0
+      let step := dy * 6
+      let nextInt := Int.ofNat st.scrollYSub + step
+      let clamped := if nextInt < 0 then 0 else min limit nextInt.toNat
+      if clamped == st.scrollYSub then (m, none)
+      else onlyUi { st with scrollYSub := clamped }
+  | .scrollTo _ off =>
+    onlyUi { st with scrollYSub := off }
+  | .key sym mods .pressed =>
+    let hasSuperOrCtrl := (mods &&& 0x0A) != 0
+    if sym == 0xFF1B then -- Escape
+      onlyUi (reduce st .escape)
+    else if sym == 0xFF51 && st.viewerTileId.isSome then -- Left arrow
+      let s1 := reduce st (.stepViewer (-1))
+      match s1.viewerTileId with | some id => openTile s1 id | none => onlyUi s1
+    else if sym == 0xFF53 && st.viewerTileId.isSome then -- Right arrow
+      let s1 := reduce st (.stepViewer 1)
+      match s1.viewerTileId with | some id => openTile s1 id | none => onlyUi s1
+    else if hasSuperOrCtrl && (sym == 0x6B || sym == 0x4B) then -- Cmd/Ctrl+K
+      onlyUi (if st.paletteOpen then reduce st .escape else reduce st .openPalette)
+    else if hasSuperOrCtrl && (sym == 0x62 || sym == 0x42) then -- Cmd/Ctrl+B
+      onlyUi (reduce st .toggleSidebar)
+    else if sym == 0x74 || sym == 0x54 then -- T
+      onlyUi (reduce st .toggleTheme)
+    else if sym == 0x69 || sym == 0x49 then -- I
+      if st.viewerTileId.isSome then onlyUi (reduce st .toggleInspector)
+      else withCmd st (.importCamera "auto" st.format (some 25))
+    else if sym == 0x73 || sym == 0x53 then -- S
+      withCmd st (.scanCamera "usb")
+    else if sym == 0x31 then -- 1
+      onlyUi (reduce st (.switchTab .camera))
+    else if sym == 0x32 then -- 2
+      onlyUi (reduce st (.switchTab .imported))
+    else if sym == 0x2B || sym == 0x3D then -- + / =
+      onlyUi (reduce st (.zoomBy 30))
+    else if sym == 0x2D then -- -
+      onlyUi (reduce st (.zoomBy (-30)))
+    else if sym == 0xFFC2 then -- F5
+      withCmd st .refreshAll
+    else
+      (m, none)
+  | .pointerMove _ _ | .pointerLeave =>
+    (m, some vp)
+  | .resize _ _ | .scale _ =>
+    (m, some vp)
+  | _ => (m, none)
 
 def runSelfTest : IO UInt32 := do
   let s0 := initialDemoState .dark
@@ -196,23 +452,91 @@ def runSelfTest : IO UInt32 := do
 def main (args : List String) : IO UInt32 := do
   if args.contains "--self-test" then
     return ← runSelfTest
-  let mode : ThemeMode := if args.contains "--light" then .light else .dark
-  let state := initialDemoState mode
-  match args.dropWhile (· != "--headless-golden") with
-  | "--headless-golden" :: outPath :: _ =>
-    let w := 1280
-    let h := 800
-    let rgba := renderSceneRGBA state w h
-    let png := encodeRGBA8PNG w h rgba
-    IO.FS.writeBinFile outPath png
-    IO.println s!"wrote golden {outPath} ({w}x{h}, {png.size} bytes, theme={reprStr mode})"
+  let baseCfg := Runtime.parseRuntimeArgs args
+  let mode : ThemeMode := if baseCfg.darkTheme then .dark else .light
+  -- Use Vulkan WSI `vkPresent` by default so real RGBA8 photos (`Prim.image`) render cleanly
+  -- via zero-copy Vulkan 1.3 swapchain with automatic `wl_shm` fallback.
+  let gpuMode := match baseCfg.gpuMode with
+    | .auto => .present
+    | other => other
+  let rcfg : Runtime.RuntimeConfig :=
+    { baseCfg with
+      title := "Fuji Bridge"
+      gpuMode := gpuMode
+      fontPattern := "IBM Plex Sans,Inter,sans-serif" }
+
+  if let some outPath := rcfg.headlessGolden then
+    let initSt := initialDemoState mode
+    let rt0 ← Runtime.initRuntime { rcfg with headless := true } initSt
+    let rt1 ← Runtime.stepFrameWithRegions rt0 (fun _ s _ => (s, none)) Ui.buildFrame
+    if let some parent := outPath.parent then
+      IO.FS.createDirAll parent
+    Vulkan.writeFramebufferPNG rt1.vulkan outPath
+    Runtime.shutdownRuntime rt1
+    IO.println s!"wrote golden {outPath} ({rcfg.width}x{rcfg.height}, theme={reprStr mode})"
     return 0
-  | _ =>
-    let probe ← probeDaemon
-    IO.println s!"FujiDesktop (pure lean-ui, theme={reprStr mode}, fonts={defaultFonts.uiSans}/{defaultFonts.metricsMono})"
-    IO.println s!"Daemon socket: {probe.socketPath} ({if probe.reachable then "online" else "offline"}: {probe.rawSummary})"
-    IO.println "Hint: pass --self-test or --headless-golden <path.png> [--light]"
+
+  -- Interactive live Wayland window!
+  try
+    let initModel : LiveModel := { ui := initialLiveState mode }
+    let rt0 ← Runtime.openWindowRuntime rcfg "fuji-bridge" initModel
+    let qRef ← IO.mkRef (#[] : Array BgUpdate)
+    let cacheRef ← IO.mkRef ({} : ImageCache)
+
+    let rt ← Runtime.withProducerWake fun wakeFd notify => do
+      -- Kick off initial async load of local library + USB/BLE camera detection
+      spawnCommand .refreshAll qRef cacheRef notify
+      Runtime.runWindow rt0
+        handleEvent
+        (fun rt => do
+          let cache ← cacheRef.get
+          let rtUi : Runtime.RuntimeState FujiState :=
+            { app := rt.app.ui
+              wayland := rt.wayland
+              vulkan := rt.vulkan
+              atlas :=
+                if rt.atlas.imagesGen != cache.gen then
+                  { rt.atlas with images := cache.buffers, imagesGen := cache.gen }
+                else rt.atlas
+              primaryFont := rt.primaryFont
+              monoFont := rt.monoFont
+              boldFont := rt.boldFont
+              mediumFont := rt.mediumFont
+              semiboldFont := rt.semiboldFont
+              focus := rt.focus
+              focusVisible := rt.focusVisible
+              windowFocused := rt.windowFocused
+              hoveredEntity := rt.hoveredEntity
+              hitRegions := rt.hitRegions
+              scrollRegions := rt.scrollRegions
+              activeScrollbarDrag := rt.activeScrollbarDrag
+              focusableOrder := rt.focusableOrder
+              pressedEntity := rt.pressedEntity }
+          Ui.buildFrame rtUi)
+        (fun rt => do
+          -- Drain pending UI commands into background worker tasks
+          let mut model := rt.app
+          if !model.pendingCmds.isEmpty then
+            for c in model.pendingCmds do
+              spawnCommand c qRef cacheRef notify
+            model := { model with pendingCmds := [] }
+          -- Drain completed background updates into UI state
+          let ups ← qRef.modifyGet (fun arr => (arr, #[]))
+          if ups.isEmpty then
+            return (model, none)
+          else
+            let cache ← cacheRef.get
+            let nextUi := ups.foldl (applyUpdate cache) model.ui
+            return ({ model with ui := nextUi }, some rt.viewportDeviceRect))
+        (fun _ => true)
+        (fun _ _ _ => none)
+        (some wakeFd)
+        (fun m => !m.pendingCmds.isEmpty)
+    Runtime.shutdownRuntime rt
     return 0
+  catch e =>
+    IO.eprintln s!"fuji-bridge-desktop: cannot open Wayland window: {e}"
+    return 1
 
 end FujiDesktop
 
