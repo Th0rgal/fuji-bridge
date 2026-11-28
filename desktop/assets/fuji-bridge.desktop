@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Fuji Bridge
+Comment=Local-first Fujifilm X-series photo bridge (USB, BLE, Wi-Fi, Recipes, B2)
+Exec=fuji-bridge-desktop
+Icon=fuji-bridge
+Terminal=false
+Categories=Graphics;Photography;
+StartupWMClass=fuji-bridge
