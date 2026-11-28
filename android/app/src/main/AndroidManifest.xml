@@ -19,8 +19,10 @@
 
     <application
         android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
         android:label="Fuji Bridge"
-        android:supportsRtl="true">
+        android:supportsRtl="true"
+        android:theme="@android:style/Theme.Material.NoActionBar">
 
         <!-- Razr 60 Ultra native cover-screen full-bleed support -->
         <meta-data

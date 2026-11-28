@@ -15,17 +15,28 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.SettingsBackupRestore
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -34,15 +45,16 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
-enum class AndroidNavTab(val label: String) {
-    PHOTOS("Photos"),
-    RECIPES("Recipes"),
-    BACKUP("Backup"),
-    DIAGNOSTICS("Trace"),
+enum class AndroidNavTab(val label: String, val icon: ImageVector) {
+    PHOTOS("Photos", Icons.Rounded.PhotoLibrary),
+    RECIPES("Recipes", Icons.Rounded.Tune),
+    BACKUP("Backup", Icons.Rounded.SettingsBackupRestore),
+    DIAGNOSTICS("Trace", Icons.Rounded.Terminal),
 }
 
 enum class ImportFormatChoice(val apiValue: String, val label: String) {
@@ -65,8 +77,10 @@ data class FujiUiState(
     val transportLabel: String = "Idle",
     val usbReady: Boolean = false,
     val bleTag: String? = null,
+    val bleBonded: Boolean = false,
+    val bleKind: String? = null,
     val busy: Boolean = false,
-    val phase: String = "Plug USB-C or wake over Bluetooth",
+    val phase: String = "Plug USB-C or turn on camera Bluetooth",
     val progressIndex: Int = 0,
     val progressCount: Int = 0,
     val progressFraction: Float = 0f,
@@ -83,6 +97,8 @@ fun FujiBridgeRoot(
     state: FujiUiState,
     onImportUsb: () -> Unit,
     onWakeAndImportWifi: () -> Unit,
+    onCancel: () -> Unit,
+    onRefresh: () -> Unit,
     onBackupSettings: () -> Unit,
     onSelectFormat: (ImportFormatChoice) -> Unit,
     onSelectScope: (Int?) -> Unit,
@@ -95,12 +111,15 @@ fun FujiBridgeRoot(
         RazrCoverScreen(
             state = state,
             onPrimaryAction = if (state.usbReady) onImportUsb else onWakeAndImportWifi,
+            onCancel = onCancel,
         )
     } else {
         FullPhoneScreen(
             state = state,
             onImportUsb = onImportUsb,
             onWakeAndImportWifi = onWakeAndImportWifi,
+            onCancel = onCancel,
+            onRefresh = onRefresh,
             onBackupSettings = onBackupSettings,
             onSelectFormat = onSelectFormat,
             onSelectScope = onSelectScope,
@@ -117,8 +136,14 @@ fun FujiBridgeRoot(
 private fun RazrCoverScreen(
     state: FujiUiState,
     onPrimaryAction: () -> Unit,
+    onCancel: () -> Unit,
 ) {
     val pal = LocalFujiPalette.current
+    val dotColor = when {
+        state.usbReady || state.bleBonded -> pal.good
+        state.bleTag != null -> pal.amber
+        else -> pal.fgSubtle
+    }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -135,7 +160,7 @@ private fun RazrCoverScreen(
                     modifier = Modifier
                         .size(8.dp)
                         .clip(CircleShape)
-                        .background(if (state.usbReady || state.bleTag != null) pal.good else pal.fgSubtle)
+                        .background(dotColor)
                 )
                 Text(
                     text = state.cameraName,
@@ -159,43 +184,62 @@ private fun RazrCoverScreen(
                 overflow = TextOverflow.Ellipsis,
             )
             if (state.busy) {
-                LinearProgressIndicator(
-                    progress = { state.progressFraction.coerceIn(0f, 1f) },
-                    modifier = Modifier.fillMaxWidth().height(4.dp),
-                    color = pal.accent,
-                    trackColor = pal.border,
-                )
-                Text(
-                    text = String.format(
-                        "%d/%d · %.1f MB/s",
-                        state.progressIndex,
-                        state.progressCount,
-                        state.speedMbps,
-                    ),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = pal.fgStrong,
-                )
+                if (state.progressCount > 0) {
+                    LinearProgressIndicator(
+                        progress = { state.progressFraction.coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth().height(4.dp),
+                        color = pal.accent,
+                        trackColor = pal.border,
+                    )
+                    Text(
+                        text = String.format(
+                            "%d/%d · %.1f MB/s",
+                            state.progressIndex,
+                            state.progressCount,
+                            state.speedMbps,
+                        ),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = pal.fgStrong,
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth().height(4.dp),
+                        color = pal.accent,
+                        trackColor = pal.border,
+                    )
+                }
             }
         }
 
-        Button(
-            onClick = onPrimaryAction,
-            enabled = !state.busy,
-            modifier = Modifier.fillMaxWidth().height(44.dp),
-            shape = RoundedCornerShape(10.dp),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = pal.fgStrong,
-                contentColor = pal.bg,
-            ),
-        ) {
-            Text(
-                text = when {
-                    state.busy -> "Importing..."
-                    state.usbReady -> "Import USB"
-                    else -> "Wake & Import"
-                },
-                style = MaterialTheme.typography.titleMedium,
-            )
+        if (state.busy) {
+            Button(
+                onClick = onCancel,
+                modifier = Modifier.fillMaxWidth().height(44.dp),
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = pal.bad,
+                    contentColor = pal.bg,
+                ),
+            ) {
+                Icon(Icons.Rounded.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Stop", style = MaterialTheme.typography.titleMedium)
+            }
+        } else {
+            Button(
+                onClick = onPrimaryAction,
+                modifier = Modifier.fillMaxWidth().height(44.dp),
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = pal.fgStrong,
+                    contentColor = pal.bg,
+                ),
+            ) {
+                Text(
+                    text = if (state.usbReady) "Import USB" else "Wake & Import",
+                    style = MaterialTheme.typography.titleMedium,
+                )
+            }
         }
     }
 }
@@ -205,6 +249,8 @@ private fun FullPhoneScreen(
     state: FujiUiState,
     onImportUsb: () -> Unit,
     onWakeAndImportWifi: () -> Unit,
+    onCancel: () -> Unit,
+    onRefresh: () -> Unit,
     onBackupSettings: () -> Unit,
     onSelectFormat: (ImportFormatChoice) -> Unit,
     onSelectScope: (Int?) -> Unit,
@@ -214,25 +260,34 @@ private fun FullPhoneScreen(
     Scaffold(
         containerColor = pal.bg,
         bottomBar = {
-            NavigationBar(containerColor = pal.surface) {
+            NavigationBar(
+                containerColor = pal.surface,
+                tonalElevation = 0.dp,
+            ) {
                 AndroidNavTab.entries.forEach { tab ->
                     NavigationBarItem(
                         selected = state.navTab == tab,
                         onClick = { onSelectTab(tab) },
                         icon = {
-                            Text(
-                                text = tab.label.take(1),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = if (state.navTab == tab) pal.fgStrong else pal.fgMuted,
+                            Icon(
+                                imageVector = tab.icon,
+                                contentDescription = tab.label,
+                                modifier = Modifier.size(20.dp),
                             )
                         },
                         label = {
                             Text(
                                 text = tab.label,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (state.navTab == tab) pal.fgStrong else pal.fgMuted,
                             )
                         },
+                        colors = NavigationBarItemDefaults.colors(
+                            selectedIconColor = pal.fgStrong,
+                            selectedTextColor = pal.fgStrong,
+                            unselectedIconColor = pal.fgMuted,
+                            unselectedTextColor = pal.fgMuted,
+                            indicatorColor = pal.surfaceElevated,
+                        ),
                     )
                 }
             }
@@ -241,14 +296,35 @@ private fun FullPhoneScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .statusBarsPadding()
                 .padding(innerPadding)
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+                .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Fuji Bridge",
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = pal.fgStrong,
+                )
+                Spacer(Modifier.weight(1f))
+                IconButton(onClick = onRefresh, enabled = !state.busy) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = "Scan USB and Bluetooth",
+                        tint = pal.fgMuted,
+                    )
+                }
+            }
+
             CameraCard(
                 state = state,
                 onImportUsb = onImportUsb,
                 onWakeAndImportWifi = onWakeAndImportWifi,
+                onCancel = onCancel,
                 onSelectFormat = onSelectFormat,
                 onSelectScope = onSelectScope,
             )
@@ -268,10 +344,18 @@ private fun CameraCard(
     state: FujiUiState,
     onImportUsb: () -> Unit,
     onWakeAndImportWifi: () -> Unit,
+    onCancel: () -> Unit,
     onSelectFormat: (ImportFormatChoice) -> Unit,
     onSelectScope: (Int?) -> Unit,
 ) {
     val pal = LocalFujiPalette.current
+    val dotColor = when {
+        state.usbReady || state.bleBonded -> pal.good
+        state.bleTag != null -> pal.amber
+        else -> pal.fgSubtle
+    }
+    val phaseIsError = state.phase.startsWith("Failed:") || state.phase.startsWith("USB failed:")
+
     Surface(
         color = pal.surface,
         shape = RoundedCornerShape(10.dp),
@@ -287,45 +371,56 @@ private fun CameraCard(
                     modifier = Modifier
                         .size(9.dp)
                         .clip(CircleShape)
-                        .background(if (state.usbReady || state.bleTag != null) pal.good else pal.fgSubtle)
+                        .background(dotColor)
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
                     text = state.cameraName,
                     style = MaterialTheme.typography.headlineSmall,
                     color = pal.fgStrong,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
-                Spacer(Modifier.weight(1f))
+                Spacer(Modifier.width(8.dp))
                 Text(
                     text = state.transportLabel,
                     style = MaterialTheme.typography.labelMedium,
-                    color = pal.fgMuted,
+                    color = if (state.usbReady) pal.good else if (state.bleTag != null && !state.bleBonded) pal.amber else pal.fgMuted,
                 )
             }
 
             Text(
                 text = state.phase,
                 style = MaterialTheme.typography.bodyMedium,
-                color = pal.fgMuted,
+                color = if (phaseIsError) pal.bad else pal.fgMuted,
             )
 
             if (state.busy) {
-                LinearProgressIndicator(
-                    progress = { state.progressFraction.coerceIn(0f, 1f) },
-                    modifier = Modifier.fillMaxWidth().height(4.dp),
-                    color = pal.accent,
-                    trackColor = pal.border,
-                )
-                Text(
-                    text = String.format(
-                        "%d / %d · %.1f MB/s",
-                        state.progressIndex,
-                        state.progressCount,
-                        state.speedMbps,
-                    ),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = pal.fgStrong,
-                )
+                if (state.progressCount > 0) {
+                    LinearProgressIndicator(
+                        progress = { state.progressFraction.coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth().height(4.dp),
+                        color = pal.accent,
+                        trackColor = pal.border,
+                    )
+                    Text(
+                        text = String.format(
+                            "%d / %d · %.1f MB/s",
+                            state.progressIndex,
+                            state.progressCount,
+                            state.speedMbps,
+                        ),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = pal.fgStrong,
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth().height(4.dp),
+                        color = pal.accent,
+                        trackColor = pal.border,
+                    )
+                }
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -336,7 +431,7 @@ private fun CameraCard(
                             .clip(RoundedCornerShape(6.dp))
                             .background(if (selected) pal.surfaceElevated else pal.bg)
                             .border(1.dp, if (selected) pal.accent else pal.border, RoundedCornerShape(6.dp))
-                            .clickable { onSelectFormat(choice) }
+                            .clickable(enabled = !state.busy) { onSelectFormat(choice) }
                             .padding(horizontal = 10.dp, vertical = 5.dp),
                     ) {
                         Text(
@@ -347,14 +442,14 @@ private fun CameraCard(
                     }
                 }
                 Spacer(Modifier.weight(1f))
-                listOf(25 to "25", 100 to "100", null to "All").forEach { (scope, label) ->
+                listOf(5 to "5", 25 to "25", 100 to "100", null to "All").forEach { (scope, label) ->
                     val selected = state.latestScope == scope
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
                             .background(if (selected) pal.surfaceElevated else pal.bg)
                             .border(1.dp, if (selected) pal.fgMuted else pal.border, RoundedCornerShape(6.dp))
-                            .clickable { onSelectScope(scope) }
+                            .clickable(enabled = !state.busy) { onSelectScope(scope) }
                             .padding(horizontal = 9.dp, vertical = 5.dp),
                     ) {
                         Text(
@@ -367,26 +462,40 @@ private fun CameraCard(
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = if (state.usbReady) onImportUsb else onWakeAndImportWifi,
-                    enabled = !state.busy,
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(8.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = pal.fgStrong,
-                        contentColor = pal.bg,
-                    ),
-                ) {
-                    Text(if (state.usbReady) "Import USB" else "Wake & Import Wi-Fi")
-                }
-                if (state.usbReady) {
-                    OutlinedButton(
-                        onClick = onWakeAndImportWifi,
-                        enabled = !state.busy,
+                if (state.busy) {
+                    Button(
+                        onClick = onCancel,
+                        modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(8.dp),
-                        border = BorderStroke(1.dp, pal.border),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = pal.bad,
+                            contentColor = pal.bg,
+                        ),
                     ) {
-                        Text("Wi-Fi", color = pal.fg)
+                        Icon(Icons.Rounded.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Stop Import")
+                    }
+                } else {
+                    Button(
+                        onClick = if (state.usbReady) onImportUsb else onWakeAndImportWifi,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(8.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = pal.fgStrong,
+                            contentColor = pal.bg,
+                        ),
+                    ) {
+                        Text(if (state.usbReady) "Import USB" else "Wake & Import Wi-Fi")
+                    }
+                    if (state.usbReady) {
+                        OutlinedButton(
+                            onClick = onWakeAndImportWifi,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, pal.border),
+                        ) {
+                            Text("Wi-Fi", color = pal.fg)
+                        }
                     }
                 }
             }
@@ -399,7 +508,7 @@ private fun ImportedList(items: List<ImportedItemUi>) {
     val pal = LocalFujiPalette.current
     if (items.isEmpty()) {
         Text(
-            text = "No imported frames yet. Files are saved to Pictures/Fuji Bridge.",
+            text = "No imported frames yet. Files are saved to Pictures/Fuji Bridge.\nFor USB-C: set camera USB Mode to USB Card Reader.",
             style = MaterialTheme.typography.bodyMedium,
             color = pal.fgSubtle,
         )
@@ -494,6 +603,14 @@ private fun BackupPanel(summary: String, busy: Boolean, onBackup: () -> Unit) {
 @Composable
 private fun DiagnosticsLogList(logs: List<String>) {
     val pal = LocalFujiPalette.current
+    if (logs.isEmpty()) {
+        Text(
+            text = "Live USB-C, BLE, and PTP trace events appear here.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = pal.fgSubtle,
+        )
+        return
+    }
     LazyColumn(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         items(logs) { line ->
             Text(

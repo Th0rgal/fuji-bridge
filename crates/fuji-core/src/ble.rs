@@ -271,7 +271,7 @@ impl FujiWake {
             gatt.subscribe(uuid, is_indication).await;
         }
 
-        let ssid = Self::text(&gatt.read(FujiBle::SSID).await?);
+        let mut ssid = Self::text(&gatt.read(FujiBle::SSID).await?);
         log("SSID", &ssid);
 
         // Drain any stale indication before sending the launch request.
@@ -283,16 +283,20 @@ impl FujiWake {
             "03 00 (InCameraViewing, as XApp does for an import)",
         );
 
-        let password = gatt
-            .read(FujiBle::PASSWORD)
-            .await
-            .map(|d| Self::text(&d))
-            .unwrap_or_default();
-        if password.is_empty() {
-            log("Password", "none");
-        } else {
-            log("Password", &format!("{} characters", password.len()));
-        }
+        let pre_password = match gatt.read(FujiBle::PASSWORD).await {
+            Ok(d) => {
+                let p = Self::text(&d);
+                log(
+                    "Password (pre-AP)",
+                    &format!("{} chars ({} raw bytes)", p.len(), d.len()),
+                );
+                p
+            }
+            Err(e) => {
+                log("Password (pre-AP) read err", &e.to_string());
+                String::new()
+            }
+        };
 
         let mut busy_answers = 0u32;
         loop {
@@ -308,16 +312,53 @@ impl FujiWake {
                 break;
             }
             busy_answers += 1;
-            if busy_answers >= 3 {
+            if busy_answers >= 6 {
                 return Err(BleError::Busy);
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::sleep(Duration::from_millis(600)).await;
             gatt.write(FujiBle::WIFI_WAKE, &FujiBle::IMPORT_FUNCTION)
                 .await?;
             log(
                 "Wi-Fi wake sent",
                 &format!("again after a busy answer ({busy_answers})"),
             );
+        }
+
+        // Re-read PASSWORD (and SSID) AFTER AP_STATE indicates the Wi-Fi AP is up:
+        // X100VI fw >= 1.31 generates a fresh per-session WPA2 passphrase when launching its AP,
+        // so reading before INDICATION_1 can return a stale passphrase and fail 4-way handshake (reason 15).
+        let password = match gatt.read(FujiBle::PASSWORD).await {
+            Ok(d) => {
+                let fresh = Self::text(&d);
+                if fresh != pre_password {
+                    log(
+                        "Password (post-AP)",
+                        &format!(
+                            "UPDATED ({} -> {} chars, {} raw bytes)",
+                            pre_password.len(),
+                            fresh.len(),
+                            d.len()
+                        ),
+                    );
+                } else {
+                    log(
+                        "Password (post-AP)",
+                        &format!("{} chars ({} raw bytes)", fresh.len(), d.len()),
+                    );
+                }
+                if fresh.is_empty() { pre_password } else { fresh }
+            }
+            Err(e) => {
+                log("Password (post-AP) read err", &e.to_string());
+                pre_password
+            }
+        };
+        if let Ok(fresh_ssid_bytes) = gatt.read(FujiBle::SSID).await {
+            let fresh_ssid = Self::text(&fresh_ssid_bytes);
+            if !fresh_ssid.is_empty() && fresh_ssid != ssid {
+                log("SSID (post-AP)", &fresh_ssid);
+                ssid = fresh_ssid;
+            }
         }
 
         if ssid.is_empty() {

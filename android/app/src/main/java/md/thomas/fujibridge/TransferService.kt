@@ -7,10 +7,13 @@ import android.app.Service
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.provider.MediaStore
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import java.io.File
 
 /**
@@ -84,7 +87,12 @@ class TransferService : Service() {
             }
             else -> {
                 acquireWakeLock()
-                startForeground(NOTIF_ID, buildNotification(title, detail))
+                val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                } else {
+                    0
+                }
+                ServiceCompat.startForeground(this, NOTIF_ID, buildNotification(title, detail), fgsType)
             }
         }
         return START_NOT_STICKY

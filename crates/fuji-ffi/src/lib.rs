@@ -16,8 +16,31 @@ uniffi::setup_scaffolding!();
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum FfiError {
-    #[error("{message}")]
-    Failed { message: String },
+    #[error("{detail}")]
+    Failed { detail: String },
+}
+
+#[derive(uniffi::Object)]
+pub struct FfiCancelToken {
+    inner: Arc<RunControl>,
+}
+
+#[uniffi::export]
+impl FfiCancelToken {
+    #[uniffi::constructor]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: RunControl::new(false),
+        })
+    }
+
+    pub fn cancel(&self) {
+        self.inner.abort();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.is_aborted()
+    }
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -217,7 +240,7 @@ pub async fn ble_wake_wifi(
     })
     .await
     .map_err(|e| FfiError::Failed {
-        message: e.to_string(),
+        detail: e.to_string(),
     })?;
     Ok(FfiCameraWifi {
         ssid: wifi.ssid,
@@ -246,7 +269,7 @@ pub async fn ble_download_backup(
     )
     .await
     .map_err(|e| FfiError::Failed {
-        message: e.to_string(),
+        detail: e.to_string(),
     })?;
     Ok(FfiBackupResult { name, data })
 }
@@ -261,6 +284,7 @@ pub async fn import_over_wifi(
     format: String,
     resized_small: bool,
     only_handles: Option<Vec<u32>>,
+    cancel: Option<Arc<FfiCancelToken>>,
     listener: Option<Arc<dyn AndroidProgressListener>>,
 ) -> FfiRunResult {
     let link: Arc<dyn ByteLink> = Arc::new(
@@ -280,6 +304,7 @@ pub async fn import_over_wifi(
         },
         only_handles,
         false,
+        cancel,
         listener,
     )
     .await
@@ -292,6 +317,7 @@ pub async fn import_over_usb(
     latest: Option<u32>,
     format: String,
     only_handles: Option<Vec<u32>>,
+    cancel: Option<Arc<FfiCancelToken>>,
     listener: Option<Arc<dyn AndroidProgressListener>>,
 ) -> FfiRunResult {
     let link: Arc<dyn ByteLink> = Arc::new(UsbLink::new(
@@ -308,6 +334,7 @@ pub async fn import_over_usb(
         ImportSize::Original,
         only_handles,
         false,
+        cancel,
         listener,
     )
     .await
@@ -318,6 +345,7 @@ pub async fn browse_over_wifi(
     host: String,
     port: u16,
     latest: Option<u32>,
+    cancel: Option<Arc<FfiCancelToken>>,
     listener: Option<Arc<dyn AndroidProgressListener>>,
 ) -> FfiRunResult {
     let link: Arc<dyn ByteLink> = Arc::new(
@@ -333,6 +361,7 @@ pub async fn browse_over_wifi(
         ImportSize::Original,
         None,
         true,
+        cancel,
         listener,
     )
     .await
@@ -357,6 +386,7 @@ async fn run_import_impl(
     size: ImportSize,
     only_handles: Option<Vec<u32>>,
     preview_only: bool,
+    cancel: Option<Arc<FfiCancelToken>>,
     listener: Option<Arc<dyn AndroidProgressListener>>,
 ) -> FfiRunResult {
     let previews = Arc::new(std::sync::Mutex::new(Vec::<CardPhoto>::new()));
@@ -402,7 +432,9 @@ async fn run_import_impl(
             transfer_timeout: Some(Duration::from_secs(30)),
             size,
             format,
-            control: RunControl::new(false),
+            control: cancel
+                .map(|c| c.inner.clone())
+                .unwrap_or_else(|| RunControl::new(false)),
             ..Default::default()
         },
         log_cb,
