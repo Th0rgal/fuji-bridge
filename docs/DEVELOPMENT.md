@@ -1,6 +1,25 @@
 # Development notes
 
-Native iOS import for a Fujifilm X100 VI. Quiet Ink, the same paper and type as [thomas.md](https://thomas.md) and the OpenHealth iOS app: warm paper, New York titles, SF Mono for every number, a hairline instead of a card, color only when something is actually wrong.
+Fuji Bridge v2 reimplements the original macOS/iOS Swift client (preserved on branch `apple` / tag `v1-apple`) for **NixOS** and **Android**, sharing a single Rust protocol crate (`crates/fuji-core`).
+
+## v2 Architecture
+
+- **`crates/fuji-core`**: Zero-UI, async Rust engine preserving every protocol workaround documented below (82-byte Fuji init retry, 50 ms settle, `0xD212`/`0xDF00` OK wait, `0xD621` newest-first handles, `0x9803` fast `ObjectSize`/`ObjectFileName`/`DateCreated` props with `0xD227` fallback, 512-byte USB realignment, `.part` streaming resume, `FF D8..FF D9` JPEG + `FUJIFILMCCD-RAW ` RAF integrity validation, JPEG+RAF pair grouping, BLE `0x04D8` wake + `FujiBackup` ~33 KB settings download, and MakerNote `0x927C` recipe parsing from both `.JPG` and `.RAF` embedded previews).
+- **`crates/fuji-daemon`** (`fuji-bridged` + `fuji-bridge-cli`):
+  - Direct Linux USB PTP via `nusb` (with udev `ID_GPHOTO2=0` so `gvfs`/`gphoto2` never claim the interface or trigger a 32 s index).
+  - BlueZ D-Bus GATT client (`zbus`) and NetworkManager D-Bus Wi-Fi join/restore, plus `SO_BINDTODEVICE` pinning for `192.168.0.1`.
+  - Local SQLite index (`library.sqlite3`) tracking SHA-256, JPEG+RAF pairs, MakerNote recipes, and Backblaze B2 archival status.
+  - Opt-in Backblaze B2 archival via `rclone` (`--immutable`, zero plaintext credentials) writing dated `_manifests/YYYY-MM-DD-SHA256SUMS.txt` manifests.
+- **`desktop/lean`** (`fuji-bridge-desktop`):
+  - Pure Lean 4 UI shell designed for `Th0rgal/lean-ui` (zero GTK, zero WebKitGTK, zero Electron) with Orb Dark (`starship-subtle`) + Quiet Ink Light palettes, `FujiDesktop.GridLayout`, `FujiDesktop.Rpc`, `--headless-golden` PNG output, and kernel-checked `FujiDesktop.Spec` invariants (`0 sorryAx`, `0 native_decide`).
+  - **Upstream `lean-ui` live Wayland hookup**: `Th0rgal/lean-ui` currently renders `--headless-golden` PNGs in software via `LeanUI.Vulkan` and uses a single glyph atlas in `shaders/scene_sdf.glsl` (`kind == 5`). Two upstream additions in `Th0rgal/lean-ui` will unlock the live interactive Wayland window for `FujiDesktop`: (1) live `VkSwapchainKHR` / `wl_shm` frame presentation loop, and (2) `sdRoundedBox` corner masking + dedicated RGBA8 photo texture binding for `WidgetPayload.image`.
+- **`crates/fuji-ffi` + `android/`**:
+  - UniFFI (`0.28`) Rust->Kotlin bindings (`AndroidUsbBridge`, `AndroidGattBridge`, `AndroidProgressListener`).
+  - Jetpack Compose Orb UI with `UsbManager` direct bulk PTP, serialized `BluetoothGatt` queue (`MTU 517`, CCCD indication/notification distinction, `createBond()` on insufficient encryption), `WifiNetworkSpecifier` + `bindProcessToNetwork`, `connectedDevice` Foreground Service, MediaStore export to `Pictures/Fuji Bridge`, and a dedicated **Motorola Razr 60 Ultra cover-screen** layout (`com.motorola.android.cli.fullscreen_mode`) keeping the bottom-right twin cameras clear.
+
+## Legacy v1 notes (protocol & hardware measurements)
+
+The protocol measurements below were captured on a Fujifilm X100VI (firmware 1.32) during v1 and remain the ground truth implemented in `crates/fuji-core`.
 
 XApp’s copy is hard to debug because a dropped socket looks like a spinner. Fuji Bridge keeps the trace.
 

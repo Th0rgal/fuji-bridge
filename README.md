@@ -2,45 +2,90 @@
   <img src="docs/icon.png" width="128" alt="Fuji Bridge">
 </p>
 
-<h1 align="center">Fuji Bridge</h1>
+<h1 align="center">Fuji Bridge v2</h1>
 
 <p align="center">
-  Photos from your Fujifilm to your iPhone, iPad and Mac.<br>
-  Over USB or Wi-Fi, with the camera woken over Bluetooth.
+  Local-first photo transfer for Fujifilm X-series cameras on <b>NixOS</b> and <b>Android</b>.<br>
+  Over <b>USB-C PTP</b>, <b>Wi-Fi (PTP/IP)</b>, and <b>Bluetooth LE</b> (wake, pairing, settings backup), with native <b>JPEG + RAF</b> pairs, MakerNote recipes, and opt-in <b>Backblaze B2</b> archival.
 </p>
 
-<p align="center">
-  <a href="https://apps.apple.com/app/id6816612097"><b>App Store</b></a> · €4.99
-</p>
+> **Looking for the original macOS / iOS Swift app?**  
+> v1 is preserved on the [`apple`](https://github.com/Th0rgal/fuji-bridge/tree/apple) branch and the signed [`v1-apple`](https://github.com/Th0rgal/fuji-bridge/releases/tag/v1-apple) tag.
 
-<br>
+## Architecture
 
-<p align="center">
-  <img src="docs/mac.webp" width="820" alt="Fuji Bridge on the Mac">
-</p>
+Fuji Bridge v2 shares one audited Rust protocol engine across NixOS and Android:
 
-<p align="center">
-  <img src="docs/iphone-import.webp" width="240" alt="Importing">
-  &nbsp;
-  <img src="docs/iphone-camera.webp" width="240" alt="Picking on the card">
-  &nbsp;
-  <img src="docs/iphone-viewer.webp" width="240" alt="Full-size viewer">
-</p>
+| Component | Path | Role |
+|---|---|---|
+| Protocol engine | [`crates/fuji-core`](crates/fuji-core) | Fuji PTP/IP (`192.168.0.1:55740`), raw USB PTP, 512 B realignment, `.part` resume, JPEG (`FF D8..FF D9`) & `.RAF` (`FUJIFILMCCD-RAW `) integrity, JPEG+RAF pair grouping, BLE wake/backup state machines, MakerNote `0x927C` recipe reader, virtual fault-injection body & diagnostics |
+| Linux daemon & CLI | [`crates/fuji-daemon`](crates/fuji-daemon) | `fuji-bridged` + `fuji-bridge-cli`: direct `nusb` USB PTP (zero MTP indexing delay), BlueZ D-Bus BLE wake/backup, NetworkManager D-Bus auto-join/restore, `SO_BINDTODEVICE`, SQLite library index, RGBA8 thumbnails, UNIX socket JSON-RPC, opt-in Backblaze B2 archival via `rclone` with dated SHA-256 manifests |
+| Pure Lean 4 desktop shell | [`desktop/lean`](desktop/lean) | `fuji-bridge-desktop` (`lean-ui` architecture, zero GTK/WebKit/Electron): Orb Dark (`starship-subtle`) + Quiet Ink Light themes, justified photo grid, `FujiDesktop.Spec` kernel-checked UI invariants (`0 sorryAx`), `--headless-golden` PNG verification |
+| Android FFI & App | [`crates/fuji-ffi`](crates/fuji-ffi) + [`android`](android) | UniFFI Kotlin bindings + Jetpack Compose Orb app: `UsbManager` direct bulk PTP, serialized `BluetoothGatt` wake/backup, `WifiNetworkSpecifier` process-bound Wi-Fi, `connectedDevice` Foreground Service, MediaStore publishing, and **Razr 60 Ultra cover-screen** compact mode |
+| NixOS & Home Manager | [`flake.nix`](flake.nix), [`nix/`](nix) | `nixosModules.default` (udev `0x04cb` `uaccess` + `ID_GPHOTO2=0` + NetworkManager polkit) and `homeManagerModules.default` (`programs.fuji-bridge` systemd user daemon) |
 
-<br>
+## Quick Start
 
-I love my Fujifilm X100VI, but the official app kept failing me: imports stuck on a spinner, Wi-Fi dropping for no reason. So I made my own. It works over USB or Wi-Fi, lets you look at the card before copying, and tells you why when something is slow.
+### NixOS (`flake.nix`)
 
-It's private: no account, no analytics, no server. It only talks to your camera.
+Add `fuji-bridge` to your flake inputs, then enable the NixOS udev/polkit module and the Home Manager user daemon:
 
-It's also open source. Buying it is a nice way to support me, but you are free to build it yourself:
+```nix
+# configuration.nix
+services.fuji-bridge.enable = true;
 
-```sh
-brew install xcodegen
-xcodegen generate
-open FujiBridge.xcodeproj   # set your team, then Run
+# home.nix
+programs.fuji-bridge = {
+  enable = true;
+  libraryDir = "~/Pictures/Fuji Bridge";
+  defaultFormat = "jpg_and_raw"; # jpg_only | jpg_and_raw | raw_only
+  b2 = {
+    enable = true;
+    remote = "b2:th0rgal-archives/pictures/fuji";
+  };
+};
 ```
 
-Notes on the protocol, the tests and the camera's quirks: [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md). Store assets: [docs/STORE.md](docs/STORE.md).
+CLI commands (communicating with `fuji-bridged` or direct):
+
+```sh
+fuji-bridge-cli status
+fuji-bridge-cli import-usb --format jpg_and_raw --latest 25
+fuji-bridge-cli import-wifi --host 192.168.0.1 --format jpg_and_raw
+fuji-bridge-cli archive-b2 --dry-run
+fuji-bridge-cli compare   # XApp vs Fuji Bridge fault benchmark
+```
+
+### Pure Lean 4 Desktop UI
+
+```sh
+cd desktop/lean
+turbo-lean --max-memory-mb 6144 build --project-dir . FujiDesktop FujiDesktopSpec fuji-bridge-desktop
+turbo-lean --json audit-spec FujiDesktop/Spec.lean
+./.lake/build/bin/fuji-bridge-desktop --self-test
+./.lake/build/bin/fuji-bridge-desktop --headless-golden /tmp/fuji-dark.png
+```
+
+### Android (Kotlin + Compose + UniFFI)
+
+Requires `cargo-ndk`, `aarch64-linux-android` Rust target, Android NDK, and Android SDK 35:
+
+```sh
+./android/scripts/build-uniffi-android.sh
+./android/scripts/sign-and-install-apk.sh --install
+```
+
+### Rehearsing Without a Camera
+
+```sh
+# Terminal 1: simulated X100VI with flaky init, size lie, and JPEG+RAF pairs
+python3 tools/fakecam.py --flaky --lie --pairs
+
+# Terminal 2: import over loopback
+cargo run -p fuji-daemon --bin fuji-bridge-cli -- \
+  import-wifi --host 127.0.0.1 --save-dir /tmp/fuji-test --format jpg_and_raw
+```
+
+Protocol details, hardware quirks, and the `lean-ui` live Wayland integration roadmap: [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
 <sub>MIT licensed. Not affiliated with FUJIFILM Corporation.</sub>
