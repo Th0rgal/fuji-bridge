@@ -250,4 +250,163 @@ def fetchBackups : IO (Except String (List BackupEntry)) := do
 def triggerDaemonAction (args : Array String) : IO (Except String String) :=
   runCli args
 
+-- ============================================================================
+-- Folio Photos Auto-Sync Bridge (local folio-photosd / folio-photos-cli + hub)
+-- ============================================================================
+
+def folioHubUrl : IO String := do
+  match ← IO.getEnv "FOLIO_HUB_URL" with
+  | some u =>
+    let clean := u.trimAscii.toString
+    if !clean.isEmpty then
+      return if clean.endsWith "/" then (clean.dropEnd 1).toString else clean
+  | none => pure ()
+  return "http://10.88.0.1:8742"
+
+def folioSocketPath : IO String := do
+  match ← IO.getEnv "FOLIO_SOCKET" with
+  | some p =>
+    let clean := p.trimAscii.toString
+    if !clean.isEmpty then return clean
+  | none => pure ()
+  match ← IO.getEnv "XDG_RUNTIME_DIR" with
+  | some dir => return s!"{dir}/folio-photosd.sock"
+  | none => return "/tmp/folio-photosd.sock"
+
+private def runCmd (cmd : String) (args : Array String) : IO (Except String String) := do
+  try
+    let out ← IO.Process.output { cmd := cmd, args := args }
+    if out.exitCode == 0 then
+      return .ok out.stdout
+    else
+      let err := out.stderr.trimAscii.toString
+      let msg := if err.isEmpty then out.stdout.trimAscii.toString else err
+      return .error msg
+  catch e =>
+    return .error (toString e)
+
+private def escapeJsonStr (s : String) : String :=
+  s.foldl (fun acc c =>
+    if c == '\\' then acc ++ "\\\\"
+    else if c == '"' then acc ++ "\\\""
+    else if c == '\n' then acc ++ "\\n"
+    else acc.push c) ""
+
+private def urlEncodeFilename (s : String) : String :=
+  s.foldl (fun acc c =>
+    if c.isAlphanum || c == '-' || c == '_' || c == '.' then acc.push c
+    else if c == ' ' then acc ++ "%20"
+    else acc.push c) ""
+
+private def computeFileSha256 (path : String) : IO (Except String String) := do
+  match ← runCmd "sha256sum" #[path] with
+  | .error e => return .error s!"sha256sum failed: {e}"
+  | .ok out =>
+    let trimmed := out.trimAscii.toString
+    match trimmed.splitOn " " with
+    | sha :: _ =>
+      if sha.length == 64 then return .ok sha
+      else return .error s!"unexpected sha256 output: {trimmed}"
+    | [] => return .error "empty sha256sum output"
+
+private def currentEpochMs : IO Nat := do
+  match ← runCmd "date" #["+%s%3N"] with
+  | .ok out =>
+    if let some ms := out.trimAscii.toString.toNat? then
+      return ms
+  | .error _ => pure ()
+  match ← runCmd "date" #["+%s"] with
+  | .ok out =>
+    if let some secs := out.trimAscii.toString.toNat? then
+      return secs * 1000
+  | .error _ => pure ()
+  return 1700000000000
+
+private def extractStemFromFilename (fname : String) : String :=
+  let fp : System.FilePath := fname
+  match fp.fileStem with
+  | some st => st.toUpper
+  | none => fname.toUpper
+
+/-- Extract uppercase stems from `"filename":"..."` occurrences in a Folio JSON response. -/
+def parseFolioJsonStems (raw : String) : List String :=
+  let parts := raw.splitOn "\"filename\""
+  match parts with
+  | [] | [_] => []
+  | _ :: rest =>
+    rest.filterMap fun chunk =>
+      let afterColon := match chunk.splitOn ":" with
+        | _ :: tail => ":".intercalate tail
+        | [] => ""
+      match afterColon.splitOn "\"" with
+      | _ :: fname :: _ =>
+        let st := extractStemFromFilename fname
+        if st.isEmpty then none else some st
+      | _ => none
+
+/-- Pull currently favorited Fuji stems from local `folio-photosd` or the Folio hub. -/
+def fetchFolioLikedStems : IO (List String) := do
+  let sock ← folioSocketPath
+  if ← System.FilePath.pathExists sock then
+    match ← runCmd "folio-photos-cli" #["library", "{\"source\":\"fuji\",\"favorites_only\":true,\"limit\":2000}"] with
+    | .ok raw =>
+      let stems := parseFolioJsonStems raw
+      if !stems.isEmpty then return stems
+    | .error _ => pure ()
+  let hub ← folioHubUrl
+  match ← runCmd "curl" #["-fsS", "--max-time", "3", s!"{hub}/v1/assets?source=fuji&favorites_only=true&limit=2000"] with
+  | .ok raw => return parseFolioJsonStems raw
+  | .error _ => return []
+
+/-- Sync a FujiDesktop like/star into Folio Photos via local `folio-photosd` / `folio-photos-cli`,
+    falling back to direct HTTP `POST /v1/upload` + `POST /v1/ops` against the Folio hub. -/
+def syncFolioLike (tile : PhotoTile) (liked : Bool) : IO (Except String String) := do
+  let filePath := if !tile.filePath.isEmpty then tile.filePath else tile.rawPath
+  if filePath.isEmpty then
+    return .error s!"no local file path for {tile.stem}"
+  let sha ← match ← computeFileSha256 filePath with
+    | .ok h => pure h
+    | .error e => return .error e
+
+  let fp : System.FilePath := filePath
+  let parentDir := (fp.parent.map (·.toString)).getD ""
+  let fileName := fp.fileName.getD s!"{tile.stem}.JPG"
+  let valStr := if liked then "true" else "false"
+
+  -- 1. Prefer local `folio-photosd` via `folio-photos-cli` when daemon socket is up
+  let sock ← folioSocketPath
+  if ← System.FilePath.pathExists sock then
+    if liked && !parentDir.isEmpty then
+      let impParams := "{\"path\":\"" ++ escapeJsonStr parentDir ++ "\",\"source\":\"fuji\"}"
+      let _ ← runCmd "folio-photos-cli" #["import_dir", impParams]
+    let favParams := "{\"sha\":\"" ++ sha ++ "\",\"value\":" ++ valStr ++ "}"
+    match ← runCmd "folio-photos-cli" #["toggle_favorite", favParams] with
+    | .ok out =>
+      let okFlag := (out.splitOn "\"ok\":false").length <= 1
+      if okFlag then
+        let _ ← runCmd "folio-photos-cli" #["sync_now", "{}"]
+        return .ok s!"{if liked then "★ Starred" else "Unstarred"} {tile.stem} in Folio Photos"
+    | .error _ => pure ()
+
+  -- 2. Fallback: if local daemon isn't running, try direct `folio-photosd import-dir` best-effort
+  --    and push directly to the Folio hub (`POST /v1/upload` + `POST /v1/ops`) via `curl`.
+  let hub ← folioHubUrl
+  if liked then
+    let encName := urlEncodeFilename fileName
+    let uploadUrl := s!"{hub}/v1/upload?source=fuji&filename={encName}"
+    match ← runCmd "curl" #["-fsS", "--max-time", "25", "-X", "POST", "-H", "Content-Type: application/octet-stream", "--data-binary", s!"@{filePath}", uploadUrl] with
+    | .ok _ => pure ()
+    | .error e => return .error s!"Folio upload failed: {e}"
+
+  let wallMs ← currentEpochMs
+  let opsJson :=
+    "{\"ops\":[{\"hlc\":{\"wall_ms\":" ++ toString wallMs ++
+    ",\"counter\":0,\"device_id\":\"desktop-fuji-bridge\"},\"asset\":\"" ++ sha ++
+    "\",\"op\":\"set_favorite\",\"value\":" ++ valStr ++ "}]}"
+  match ← runCmd "curl" #["-fsS", "--max-time", "10", "-X", "POST", "-H", "Content-Type: application/json", "--data-raw", opsJson, s!"{hub}/v1/ops"] with
+  | .ok _ =>
+    return .ok s!"{if liked then "★ Starred" else "Unstarred"} {tile.stem} -> synced to Folio hub"
+  | .error e =>
+    return .error s!"Folio hub sync failed: {e}"
+
 end FujiDesktop

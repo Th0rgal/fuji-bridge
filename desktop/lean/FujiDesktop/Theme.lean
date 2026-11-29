@@ -47,7 +47,7 @@ def palette : ThemeMode → Palette
       bad := 0xE05D5DFF
       badWash := 0x2A1A13FF
       accent := 0x86AEE4FF
-      amber := 0xC98500FF
+      amber := 0xD9B23AFF
       sidebarOpacityPct := 76
       photoCornerPx := 4 }
   | .light =>
@@ -64,7 +64,7 @@ def palette : ThemeMode → Palette
       bad := 0xCC3B3BFF
       badWash := 0xFCEFE8FF
       accent := 0x2D6FD1FF
-      amber := 0xB37400FF
+      amber := 0xC98500FF
       sidebarOpacityPct := 72
       photoCornerPx := 4 }
 

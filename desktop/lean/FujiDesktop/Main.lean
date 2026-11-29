@@ -67,6 +67,7 @@ inductive BgCommand where
   | runCompare
   | runSpeedTest
   | stopTransfer
+  | toggleFolioLike (tile : PhotoTile) (liked : Bool)
   deriving Repr
 
 /-- Incoming async updates delivered from background worker tasks. -/
@@ -78,6 +79,7 @@ inductive BgUpdate where
   | diagnostics (lines : List String)
   | browseDone (summary : String) (tiles : List PhotoTile)
   | viewerLoaded (tileId : Nat) (details : ViewerDetails)
+  | folioLikedStems (stems : List String)
   | message (msg : String)
   | busyFlag (busy : Bool) (phase : String)
 
@@ -136,6 +138,9 @@ private def spawnCommand (cmd : BgCommand) (qRef : IO.Ref (Array BgUpdate))
         pushUpdate qRef notify (.backups bs)
       if let .ok ds ← fetchDiagnostics then
         pushUpdate qRef notify (.diagnostics ds)
+      let favStems ← fetchFolioLikedStems
+      if !favStems.isEmpty then
+        pushUpdate qRef notify (.folioLikedStems favStems)
     | .scanCamera tr =>
       pushUpdate qRef notify (.busyFlag true s!"Scanning camera ({tr})...")
       match ← fetchBrowse tr 48 with
@@ -215,6 +220,10 @@ private def spawnCommand (cmd : BgCommand) (qRef : IO.Ref (Array BgUpdate))
       let _ ← triggerDaemonAction #["ui", "stop"]
       pushUpdate qRef notify (.busyFlag false "Stopped")
       pushUpdate qRef notify (.message "Stop requested")
+    | .toggleFolioLike tile liked =>
+      match ← syncFolioLike tile liked with
+      | .ok msg => pushUpdate qRef notify (.message msg)
+      | .error err => pushUpdate qRef notify (.message s!"Folio sync: {err}")
 
 private def applyUpdate (cache : ImageCache) (st : FujiState) (u : BgUpdate) : FujiState :=
   match u with
@@ -242,20 +251,24 @@ private def applyUpdate (cache : ImageCache) (st : FujiState) (u : BgUpdate) : F
           doneCount := s.doneCount
           totalCount := s.totalCount } }
   | .library l =>
+    let tilesWithLikes := l.tiles.map fun t =>
+      { t with liked := t.liked || st.likedStems.contains t.stem.toUpper }
     { st with
       photosDir := if l.photosDir.isEmpty then st.photosDir else l.photosDir
       totalFiles := l.totalFiles
       archivedCount := l.archivedCount
-      importedTiles := l.tiles
+      importedTiles := tilesWithLikes
       statusMessage := s!"Loaded {l.tiles.length} shots from library" }
   | .recipes rs => { st with recipes := rs }
   | .backups bs => { st with backups := bs }
   | .diagnostics lines => { st with diagLines := lines }
   | .browseDone summary tiles =>
+    let tilesWithLikes := tiles.map fun t =>
+      { t with liked := t.liked || st.likedStems.contains t.stem.toUpper }
     { st with
       tab := .camera
       page := .photos
-      cameraTiles := tiles
+      cameraTiles := tilesWithLikes
       camera := { st.camera with busy := false, phase := "Card ready", doneCount := tiles.length, totalCount := tiles.length }
       statusMessage := summary }
   | .viewerLoaded tileId det =>
@@ -266,6 +279,13 @@ private def applyUpdate (cache : ImageCache) (st : FujiState) (u : BgUpdate) : F
         viewerRecipeRows := det.recipeRows
         viewerExifRows := det.exifRows }
     else st
+  | .folioLikedStems stems =>
+    let merged := stems.foldl (fun acc s => let k := s.toUpper; if acc.contains k then acc else k :: acc) st.likedStems
+    let upd (ts : List PhotoTile) := ts.map fun t => { t with liked := t.liked || merged.contains t.stem.toUpper }
+    { st with
+      likedStems := merged
+      importedTiles := upd st.importedTiles
+      cameraTiles := upd st.cameraTiles }
   | .message m => { st with statusMessage := m }
   | .busyFlag busy ph =>
     { st with camera := { st.camera with busy := busy, phase := ph }, statusMessage := ph }
@@ -290,6 +310,14 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       if !t.filePath.isEmpty then withCmd s2 (.inspectPhoto tileId t.filePath)
       else onlyUi s2
     | none => onlyUi s2
+  let toggleViewerLike (s : FujiState) : LiveModel × Damage :=
+    match s.viewerTileId.bind (fun vid => (activeTiles s).find? (fun t => t.id == vid)) with
+    | some t =>
+      let s1 := reduce s (.toggleLike t.stem)
+      let nextLiked := s1.likedStems.contains t.stem.toUpper
+      let msg := s!"{if nextLiked then "Starring" else "Unstarring"} {t.stem} in Folio Photos..."
+      withCmd { s1 with statusMessage := msg } (.toggleFolioLike t nextLiked)
+    | none => (m, none)
 
   match ev with
   | .activate eid =>
@@ -349,6 +377,8 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       onlyUi (reduce st .escape)
     else if eid == Ui.idViewerInspector then
       onlyUi (reduce st .toggleInspector)
+    else if eid == Ui.idViewerLike then
+      toggleViewerLike st
     else if eid == Ui.idViewerPrev then
       let s1 := reduce st (.stepViewer (-1))
       match s1.viewerTileId with
@@ -402,6 +432,8 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
     else if sym == 0xFF53 && st.viewerTileId.isSome then -- Right arrow
       let s1 := reduce st (.stepViewer 1)
       match s1.viewerTileId with | some id => openTile s1 id | none => onlyUi s1
+    else if (sym == 0x66 || sym == 0x46 || sym == 0x20) && st.viewerTileId.isSome then -- F or Space
+      toggleViewerLike st
     else if hasSuperOrCtrl && (sym == 0x6B || sym == 0x4B) then -- Cmd/Ctrl+K
       onlyUi (if st.paletteOpen then reduce st .escape else reduce st .openPalette)
     else if hasSuperOrCtrl && (sym == 0x62 || sym == 0x42) then -- Cmd/Ctrl+B
@@ -445,6 +477,14 @@ def runSelfTest : IO UInt32 := do
   let placed := layoutJustifiedGrid s0.importedTiles 190 8 900
   if placed.length != s0.importedTiles.length then
     IO.eprintln "FAIL: justified grid dropped tiles"
+    return 1
+  let s4 := reduce s3 (.toggleLike "DSCF4418")
+  if !s4.likedStems.contains "DSCF4418" then
+    IO.eprintln "FAIL: toggleLike did not star DSCF4418"
+    return 1
+  let s5 := reduce s4 (.toggleLike "DSCF4418")
+  if s5.likedStems.contains "DSCF4418" then
+    IO.eprintln "FAIL: second toggleLike did not unstar DSCF4418"
     return 1
   IO.println s!"fuji-bridge-desktop self-test ok (tiles={placed.length}, darkBg={palette .dark |>.bg}, lightBg={palette .light |>.bg})"
   return 0

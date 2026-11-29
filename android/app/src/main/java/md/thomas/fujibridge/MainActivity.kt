@@ -71,6 +71,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         usbManager = getSystemService(Context.USB_SERVICE) as UsbManager
         FujiTransferEngine.init(applicationContext)
+        FolioSyncBridge.init(applicationContext)
 
         val sysFilter = IntentFilter().apply {
             addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
@@ -86,9 +87,13 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val state by FujiTransferEngine.uiState.collectAsState()
+            val likedStems by FolioSyncBridge.likedStems.collectAsState()
+            val syncStatus by FolioSyncBridge.syncStatus.collectAsState()
             FujiBridgeTheme {
                 FujiBridgeRoot(
                     state = state,
+                    likedStems = likedStems,
+                    syncStatus = syncStatus,
                     onImportUsb = { requestOrStartUsbImport() },
                     onWakeAndImportWifi = { FujiTransferEngine.startWifiImport() },
                     onCancel = { FujiTransferEngine.cancelActiveTransfer() },
@@ -98,6 +103,7 @@ class MainActivity : ComponentActivity() {
                     onSelectSize = { FujiTransferEngine.selectSize(it) },
                     onSelectScope = { FujiTransferEngine.selectScope(it) },
                     onSelectTab = { FujiTransferEngine.selectTab(it) },
+                    onToggleLike = { FolioSyncBridge.toggleLike(applicationContext, it) },
                 )
             }
         }
@@ -106,6 +112,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         FujiTransferEngine.refreshUsbState()
+        FolioSyncBridge.flushPendingAndRefresh(applicationContext)
         usbPollJob?.cancel()
         usbPollJob = lifecycleScope.launch {
             while (isActive) {

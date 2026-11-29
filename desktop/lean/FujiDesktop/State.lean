@@ -55,6 +55,7 @@ structure PhotoTile where
   sizeBytes : Nat := 0
   captured : String := ""
   handle : Nat := 0
+  liked : Bool := false
   deriving DecidableEq, Repr, Inhabited
 
 def PhotoTile.badge (t : PhotoTile) : String :=
@@ -106,6 +107,7 @@ structure FujiState where
   cameraTiles : List PhotoTile := []
   importedTiles : List PhotoTile := []
   selectedIds : List Nat := []
+  likedStems : List String := []
   -- Live daemon & hardware telemetry
   daemonOnline : Bool := false
   photosDir : String := ""
@@ -139,6 +141,16 @@ def toggleId (ids : List Nat) (target : Nat) : List Nat :=
   else
     target :: ids
 
+def toggleStem (stems : List String) (stem : String) : List String :=
+  let key := stem.toUpper
+  if stems.contains key then
+    stems.filter (· != key)
+  else
+    key :: stems
+
+def isTileLiked (s : FujiState) (t : PhotoTile) : Bool :=
+  t.liked || s.likedStems.contains t.stem.toUpper
+
 def filterTiles (flt : LibraryFilter) (tiles : List PhotoTile) : List PhotoTile :=
   match flt with
   | .all => tiles
@@ -162,6 +174,7 @@ inductive UiEvent where
   | setPaletteQuery (q : String)
   | toggleSelect (id : Nat)
   | clearSelection
+  | toggleLike (stem : String)
   | openViewer (id : Nat)
   | stepViewer (delta : Int)
   | toggleInspector
@@ -182,6 +195,16 @@ def reduce (s : FujiState) (ev : UiEvent) : FujiState :=
   | .setPaletteQuery q => { s with paletteQuery := q }
   | .toggleSelect id => { s with selectedIds := toggleId s.selectedIds id }
   | .clearSelection => { s with selectedIds := [] }
+  | .toggleLike stem =>
+    let key := stem.toUpper
+    let nextStems := toggleStem s.likedStems key
+    let nextLiked := nextStems.contains key
+    let upd (ts : List PhotoTile) :=
+      ts.map fun t => if t.stem.toUpper == key then { t with liked := nextLiked } else t
+    { s with
+      likedStems := nextStems
+      importedTiles := upd s.importedTiles
+      cameraTiles := upd s.cameraTiles }
   | .openViewer id => { s with viewerTileId := some id, paletteOpen := false, viewerTexId := none }
   | .stepViewer delta =>
     match s.viewerTileId with

@@ -42,6 +42,7 @@ def idViewerClose : EntityId := 40
 def idViewerPrev : EntityId := 41
 def idViewerNext : EntityId := 42
 def idViewerInspector : EntityId := 43
+def idViewerLike : EntityId := 44
 def idGridScroll : EntityId := 50
 def idPaletteBackdrop : EntityId := 60
 def idPaletteActionBase : EntityId := 70
@@ -397,10 +398,15 @@ def buildFrame (rt : Runtime.RuntimeState FujiState) :
 
           -- Badges & subtle bottom caption strip
           if let some t := tileOpt then
+            let liked := isTileLiked st t
             let badge := t.badge
+            if liked then
+              b := pushQuad b (tx + 8) (ty + 8) 22 18 0x141414CC 4
+              b ← drawText b rt.primaryFont 11 (tx + 14) (ty + 21) pal.amber "★"
             if !badge.isEmpty then
-              b := pushQuad b (tx + 8) (ty + 8) 34 18 0x141414CC 4
-              b ← drawText b rt.monoFont 10 (tx + 14) (ty + 21) pal.accent badge
+              let badgeX := if liked then tx + 34 else tx + 8
+              b := pushQuad b badgeX (ty + 8) 34 18 0x141414CC 4
+              b ← drawText b rt.monoFont 10 (badgeX + 6) (ty + 21) pal.accent badge
             if t.archivedB2 then
               b := pushQuad b (tx + tw - 30) (ty + 8) 22 18 0x141414CC 4
               b ← drawText b rt.monoFont 10 (tx + tw - 26) (ty + 21) pal.good "B2"
@@ -521,10 +527,20 @@ def buildFrame (rt : Runtime.RuntimeState FujiState) :
 
     -- Viewer top bar
     b := pushRRect b 0 0 stageW 50 0x121313E6 0 0 1 0 0x262626FF
+    let curLiked := match curTile with
+      | some t => isTileLiked st t
+      | none => false
     let vTitle := match curTile with
       | some t => s!"{t.stem}  ·  {if t.hasRaw && t.hasJpeg then "JPEG + RAF" else if t.hasRaw then "RAF" else "JPEG"}"
       | none => "Photo Viewer"
     b ← drawText b rt.semiboldFont 14 20 31 0xF4F4F5FF vTitle
+    b ← drawButton b rt.primaryFont idViewerLike (stageW - 346) 11 86 28
+          (if curLiked then "★ Folio" else "☆ Like (F)")
+          (hov == some idViewerLike)
+          (if curLiked then 0x2A2312FF else 0x1E1E20FF)
+          (if curLiked then 0x3A3018FF else 0x2C2C2EFF)
+          (if curLiked then 0xD9B23AFF else 0x333336FF)
+          (if curLiked then 0xD9B23AFF else 0xF4F4F5FF) 11 6
     b ← drawButton b rt.monoFont idViewerPrev (stageW - 252) 11 42 28 "<-"
           (hov == some idViewerPrev) 0x1E1E20FF 0x2C2C2EFF 0x333336FF 0xF4F4F5FF 12 6
     b ← drawButton b rt.monoFont idViewerNext (stageW - 204) 11 42 28 "->"

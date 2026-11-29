@@ -694,6 +694,9 @@ object FujiTransferEngine {
             )
         }
         refreshImportedGallery()
+        appContext?.let { ctx ->
+            FolioSyncBridge.flushPendingAndRefresh(ctx)
+        }
     }
 
     private suspend fun publishRemainingFiles(

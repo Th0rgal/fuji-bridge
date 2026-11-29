@@ -28,9 +28,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -66,6 +64,8 @@ import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SettingsBackupRestore
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.StarOutline
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Tune
@@ -114,9 +114,11 @@ import dev.chrisbanes.haze.HazeTint
 import dev.chrisbanes.haze.hazeEffect
 import dev.chrisbanes.haze.hazeSource
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Locale
 
 enum class AndroidNavTab(val label: String, val icon: ImageVector) {
     PHOTOS("Photos", Icons.Rounded.PhotoLibrary),
@@ -257,6 +259,8 @@ private fun shareImportedItem(context: Context, item: ImportedItemUi) {
 @Composable
 fun FujiBridgeRoot(
     state: FujiUiState,
+    likedStems: Set<String> = emptySet(),
+    syncStatus: Map<String, String> = emptyMap(),
     onImportUsb: () -> Unit,
     onWakeAndImportWifi: () -> Unit,
     onCancel: () -> Unit,
@@ -266,6 +270,7 @@ fun FujiBridgeRoot(
     onSelectSize: (ImportSizeChoice) -> Unit,
     onSelectScope: (Int?) -> Unit,
     onSelectTab: (AndroidNavTab) -> Unit,
+    onToggleLike: (ImportedItemUi) -> Unit = {},
 ) {
     val cfg = LocalConfiguration.current
     val isRazrCover = cfg.screenWidthDp <= 420 && cfg.screenHeightDp <= 420
@@ -279,6 +284,8 @@ fun FujiBridgeRoot(
     } else {
         FullPhoneScreen(
             state = state,
+            likedStems = likedStems,
+            syncStatus = syncStatus,
             onImportUsb = onImportUsb,
             onWakeAndImportWifi = onWakeAndImportWifi,
             onCancel = onCancel,
@@ -288,6 +295,7 @@ fun FujiBridgeRoot(
             onSelectSize = onSelectSize,
             onSelectScope = onSelectScope,
             onSelectTab = onSelectTab,
+            onToggleLike = onToggleLike,
         )
     }
 }
@@ -411,6 +419,8 @@ private fun RazrCoverScreen(
 @Composable
 private fun FullPhoneScreen(
     state: FujiUiState,
+    likedStems: Set<String>,
+    syncStatus: Map<String, String>,
     onImportUsb: () -> Unit,
     onWakeAndImportWifi: () -> Unit,
     onCancel: () -> Unit,
@@ -420,6 +430,7 @@ private fun FullPhoneScreen(
     onSelectSize: (ImportSizeChoice) -> Unit,
     onSelectScope: (Int?) -> Unit,
     onSelectTab: (AndroidNavTab) -> Unit,
+    onToggleLike: (ImportedItemUi) -> Unit,
 ) {
     val pal = LocalFujiPalette.current
     var viewerStartIndex by remember { mutableStateOf<Int?>(null) }
@@ -502,6 +513,7 @@ private fun FullPhoneScreen(
             when (state.navTab) {
                 AndroidNavTab.PHOTOS -> ImportedPhotoGrid(
                     items = state.imported,
+                    likedStems = likedStems,
                     onOpenIndex = { idx ->
                         lastViewerIndex = idx
                         viewerStartIndex = idx
@@ -525,6 +537,9 @@ private fun FullPhoneScreen(
                 FrostedPhotoPagerOverlay(
                     items = state.imported,
                     initialIndex = startIdx,
+                    likedStems = likedStems,
+                    syncStatus = syncStatus,
+                    onToggleLike = onToggleLike,
                     onDismiss = { viewerStartIndex = null },
                 )
             }
@@ -725,7 +740,7 @@ private fun ChipBox(
                 if (selected) (if (accentBorder) pal.accent else pal.fgMuted) else pal.border,
                 RoundedCornerShape(6.dp),
             )
-            .clickable(enabled = enabled, onClick = onClick)
+            .orbPressClickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 9.dp, vertical = 5.dp),
     ) {
         Text(
@@ -739,6 +754,7 @@ private fun ChipBox(
 @Composable
 private fun ImportedPhotoGrid(
     items: List<ImportedItemUi>,
+    likedStems: Set<String>,
     onOpenIndex: (Int) -> Unit,
 ) {
     val pal = LocalFujiPalette.current
@@ -757,7 +773,11 @@ private fun ImportedPhotoGrid(
         contentPadding = PaddingValues(bottom = 12.dp),
     ) {
         itemsIndexed(items, key = { _, it -> it.stem }) { index, item ->
-            PhotoGridTile(item = item, onClick = { onOpenIndex(index) })
+            PhotoGridTile(
+                item = item,
+                isLiked = likedStems.contains(item.stem.uppercase(Locale.US)),
+                onClick = { onOpenIndex(index) },
+            )
         }
     }
 }
@@ -765,6 +785,7 @@ private fun ImportedPhotoGrid(
 @Composable
 private fun PhotoGridTile(
     item: ImportedItemUi,
+    isLiked: Boolean,
     onClick: () -> Unit,
 ) {
     val pal = LocalFujiPalette.current
@@ -787,7 +808,7 @@ private fun PhotoGridTile(
             .clip(RoundedCornerShape(12.dp))
             .background(pal.surfaceElevated)
             .border(1.dp, Color(0xFFEAE5DC).copy(alpha = 0.14f), RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick),
+            .orbPressClickable(onClick = onClick),
     ) {
         val bmp = thumb
         if (bmp != null) {
@@ -825,6 +846,26 @@ private fun PhotoGridTile(
                     ),
                 ),
         )
+
+        if (isLiked) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(7.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color(0xCC141414))
+                    .border(0.75.dp, Color(0xFFD9B23A).copy(alpha = 0.35f), RoundedCornerShape(999.dp))
+                    .padding(horizontal = 6.dp, vertical = 3.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Star,
+                    contentDescription = "Favorite in Folio",
+                    tint = Color(0xFFD9B23A),
+                    modifier = Modifier.size(12.dp),
+                )
+            }
+        }
 
         Box(
             modifier = Modifier
@@ -881,6 +922,9 @@ private fun PhotoGridTile(
 private fun FrostedPhotoPagerOverlay(
     items: List<ImportedItemUi>,
     initialIndex: Int,
+    likedStems: Set<String>,
+    syncStatus: Map<String, String>,
+    onToggleLike: (ImportedItemUi) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -892,8 +936,21 @@ private fun FrostedPhotoPagerOverlay(
 
     var chromeVisible by remember { mutableStateOf(true) }
     var recipeExpanded by remember { mutableStateOf(false) }
+    var syncToastStem by remember { mutableStateOf<String?>(null) }
+    var syncToastNonce by remember { mutableStateOf(0) }
 
     val currentItem = items[pagerState.currentPage.coerceIn(0, items.lastIndex)]
+    val currentStemKey = currentItem.stem.uppercase(Locale.US)
+    val currentLiked = likedStems.contains(currentStemKey)
+    val currentSyncState = syncStatus[currentStemKey]
+
+    LaunchedEffect(syncToastNonce) {
+        if (syncToastNonce > 0) {
+            delay(2_400L)
+            syncToastStem = null
+        }
+    }
+
     var ambientBmp by remember { mutableStateOf<ImageBitmap?>(null) }
     LaunchedEffect(currentItem.previewPath) {
         ambientBmp = currentItem.previewPath?.let { ThumbCache.load(it, maxDimPx = 320) }
@@ -1197,6 +1254,45 @@ private fun FrostedPhotoPagerOverlay(
                         }
                     }
 
+                    // Subtle floating frosted Folio sync status pill (shown briefly on toggle)
+                    AnimatedVisibility(
+                        visible = syncToastStem == currentStemKey && currentSyncState != null,
+                        enter = fadeIn(tween(150)) + slideInVertically { it / 3 },
+                        exit = fadeOut(tween(220)),
+                    ) {
+                        val isSynced = currentSyncState == FolioSyncBridge.STATUS_SYNCED
+                        val isError = currentSyncState == FolioSyncBridge.STATUS_ERROR
+                        val pillColor = when {
+                            isSynced -> Color(0xFF199E70)
+                            isError -> Color(0xFFE05D5D)
+                            else -> Color(0xFFD9B23A)
+                        }
+                        val pillLabel = when {
+                            isSynced -> "Synced to Folio"
+                            isError -> "Folio sync failed"
+                            else -> "Queued for Folio"
+                        }
+                        FrostedGlassPill(hazeState = hazeState) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(pillColor),
+                                )
+                                Text(
+                                    text = pillLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = pillColor,
+                                )
+                            }
+                        }
+                    }
+
                     // Floating Monolith-style frosted dock bar
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -1204,9 +1300,7 @@ private fun FrostedPhotoPagerOverlay(
                     ) {
                         FrostedGlassPill(
                             hazeState = hazeState,
-                            modifier = Modifier.clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
+                            modifier = Modifier.orbPressClickable(
                                 enabled = currentItem.recipeText.isNotEmpty(),
                             ) {
                                 recipeExpanded = !recipeExpanded
@@ -1246,6 +1340,18 @@ private fun FrostedPhotoPagerOverlay(
                                 }
                             }
                         }
+
+                        FrostedCircleButton(
+                            hazeState = hazeState,
+                            icon = if (currentLiked) Icons.Rounded.Star else Icons.Rounded.StarOutline,
+                            contentDescription = if (currentLiked) "Remove from Folio favorites" else "Favorite in Folio",
+                            tint = if (currentLiked) Color(0xFFD9B23A) else Color(0xFFF4F4F5),
+                            onClick = {
+                                syncToastStem = currentStemKey
+                                syncToastNonce += 1
+                                onToggleLike(currentItem)
+                            },
+                        )
 
                         FrostedCircleButton(
                             hazeState = hazeState,
@@ -1291,6 +1397,7 @@ private fun FrostedCircleButton(
     icon: ImageVector,
     contentDescription: String,
     size: Dp = 42.dp,
+    tint: Color = Color(0xFFF4F4F5),
     onClick: () -> Unit,
 ) {
     FrostedGlassPill(
@@ -1298,13 +1405,13 @@ private fun FrostedCircleButton(
         cornerRadius = 999.dp,
         modifier = Modifier
             .size(size)
-            .clickable(onClick = onClick),
+            .orbPressClickable(onClick = onClick),
     ) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Icon(
                 imageVector = icon,
                 contentDescription = contentDescription,
-                tint = Color(0xFFF4F4F5),
+                tint = tint,
                 modifier = Modifier.size(20.dp),
             )
         }
