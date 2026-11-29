@@ -59,13 +59,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SettingsBackupRestore
 import androidx.compose.material.icons.rounded.Share
-import androidx.compose.material.icons.rounded.Star
-import androidx.compose.material.icons.rounded.StarOutline
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Tune
@@ -852,16 +852,16 @@ private fun PhotoGridTile(
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .padding(7.dp)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(Color(0xCC141414))
-                    .border(0.75.dp, Color(0xFFD9B23A).copy(alpha = 0.35f), RoundedCornerShape(999.dp))
-                    .padding(horizontal = 6.dp, vertical = 3.dp),
+                    .size(22.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFF141414).copy(alpha = 0.52f))
+                    .border(0.5.dp, Color(0xFFEAE5DC).copy(alpha = 0.24f), CircleShape),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.Star,
+                    imageVector = Icons.Rounded.Favorite,
                     contentDescription = "Favorite in Folio",
-                    tint = Color(0xFFD9B23A),
+                    tint = Color(0xFFEF7F8B),
                     modifier = Modifier.size(12.dp),
                 )
             }
@@ -1343,9 +1343,14 @@ private fun FrostedPhotoPagerOverlay(
 
                         FrostedCircleButton(
                             hazeState = hazeState,
-                            icon = if (currentLiked) Icons.Rounded.Star else Icons.Rounded.StarOutline,
+                            icon = if (currentLiked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
                             contentDescription = if (currentLiked) "Remove from Folio favorites" else "Favorite in Folio",
-                            tint = if (currentLiked) Color(0xFFD9B23A) else Color(0xFFF4F4F5),
+                            tint = if (currentLiked) Color(0xFFEF7F8B) else Color(0xFFF4F4F5),
+                            borderColor = if (currentLiked) {
+                                Color(0xFFEF7F8B).copy(alpha = 0.45f)
+                            } else {
+                                Color(0xFFEAE5DC).copy(alpha = 0.20f)
+                            },
                             onClick = {
                                 syncToastStem = currentStemKey
                                 syncToastNonce += 1
@@ -1370,22 +1375,23 @@ private fun FrostedGlassPill(
     hazeState: HazeState,
     modifier: Modifier = Modifier,
     cornerRadius: Dp = 999.dp,
+    borderColor: Color = Color(0xFFEAE5DC).copy(alpha = 0.20f),
     content: @Composable () -> Unit,
 ) {
     val shape = RoundedCornerShape(cornerRadius)
     val style = remember {
         HazeStyle(
-            backgroundColor = Color(0xFF131110),
-            tint = HazeTint(Color(0xFF131110).copy(alpha = 0.56f)),
-            blurRadius = 24.dp,
-            noiseFactor = 0.04f,
+            backgroundColor = Color(0xFF161413),
+            tint = HazeTint(Color(0xFF161413).copy(alpha = 0.48f)),
+            blurRadius = 22.dp,
+            noiseFactor = 0.03f,
         )
     }
     Box(
         modifier = modifier
             .clip(shape)
             .hazeEffect(state = hazeState, style = style)
-            .border(1.dp, Color(0xFFEAE5DC).copy(alpha = 0.22f), shape),
+            .border(0.75.dp, borderColor, shape),
     ) {
         content()
     }
@@ -1398,11 +1404,13 @@ private fun FrostedCircleButton(
     contentDescription: String,
     size: Dp = 42.dp,
     tint: Color = Color(0xFFF4F4F5),
+    borderColor: Color = Color(0xFFEAE5DC).copy(alpha = 0.20f),
     onClick: () -> Unit,
 ) {
     FrostedGlassPill(
         hazeState = hazeState,
         cornerRadius = 999.dp,
+        borderColor = borderColor,
         modifier = Modifier
             .size(size)
             .orbPressClickable(onClick = onClick),
