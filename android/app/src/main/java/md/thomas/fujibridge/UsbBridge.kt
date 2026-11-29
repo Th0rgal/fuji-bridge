@@ -33,7 +33,7 @@ class UsbBridge(
         private const val PTP_OP_CLOSE_SESSION = 0x1003
         private const val IO_TIMEOUT_MS = 20_000
         private const val CLOSE_TIMEOUT_MS = 1_000
-        private const val CHUNK_SIZE = 16_384
+        private const val CHUNK_SIZE = 131_072
 
         fun findFujiDevice(usbManager: UsbManager): UsbDevice? =
             usbManager.deviceList.values.firstOrNull { it.vendorId == FUJIFILM_VID }

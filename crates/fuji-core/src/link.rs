@@ -134,6 +134,7 @@ impl TcpLink {
         };
         let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
         socket.set_nodelay(true)?;
+        let _ = socket.set_recv_buffer_size(1_048_576);
         let keepalive = TcpKeepalive::new()
             .with_time(Duration::from_secs(2))
             .with_interval(Duration::from_secs(2));

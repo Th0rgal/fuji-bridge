@@ -1,6 +1,12 @@
 package md.thomas.fujibridge
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
+import android.util.LruCache
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -10,6 +16,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -18,10 +25,17 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SettingsBackupRestore
@@ -42,13 +56,26 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 enum class AndroidNavTab(val label: String, val icon: ImageVector) {
     PHOTOS("Photos", Icons.Rounded.PhotoLibrary),
@@ -63,11 +90,20 @@ enum class ImportFormatChoice(val apiValue: String, val label: String) {
     RAW("raw_only", "RAW"),
 }
 
+enum class ImportSizeChoice(val apiValue: String, val label: String) {
+    ORIGINAL("original", "Orig"),
+    SMALL("small", "3MP"),
+    EXTRA_SMALL("extra_small", "XS"),
+}
+
 data class ImportedItemUi(
     val stem: String,
     val hasJpeg: Boolean,
     val hasRaw: Boolean,
+    val hasVideo: Boolean = false,
     val film: String,
+    val recipeText: String = "",
+    val previewPath: String? = null,
     val sizeLabel: String,
 )
 
@@ -86,11 +122,62 @@ data class FujiUiState(
     val progressFraction: Float = 0f,
     val speedMbps: Double = 0.0,
     val format: ImportFormatChoice = ImportFormatChoice.JPG_AND_RAW,
+    val size: ImportSizeChoice = ImportSizeChoice.ORIGINAL,
     val latestScope: Int? = 25,
     val imported: List<ImportedItemUi> = emptyList(),
     val logs: List<String> = emptyList(),
     val backupSummary: String = "No camera backup yet",
 )
+
+private object ThumbCache {
+    private val cache = object : LruCache<String, ImageBitmap>(48) {}
+
+    suspend fun load(path: String, maxDimPx: Int): ImageBitmap? {
+        val key = "$path@$maxDimPx"
+        cache.get(key)?.let { return it }
+        return withContext(Dispatchers.IO) {
+            try {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(path, bounds)
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@withContext null
+                var sample = 1
+                val longest = maxOf(bounds.outWidth, bounds.outHeight)
+                while (longest / (sample * 2) >= maxDimPx) {
+                    sample *= 2
+                }
+                val opts = BitmapFactory.Options().apply {
+                    inSampleSize = sample
+                    inPreferredConfig = Bitmap.Config.RGB_565
+                }
+                val raw = BitmapFactory.decodeFile(path, opts) ?: return@withContext null
+                val oriented = applyExifOrientation(path, raw)
+                val img = oriented.asImageBitmap()
+                cache.put(key, img)
+                img
+            } catch (_: Throwable) {
+                null
+            }
+        }
+    }
+
+    private fun applyExifOrientation(path: String, bmp: Bitmap): Bitmap {
+        val deg = try {
+            when (ExifInterface(path).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+                ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+                ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                else -> 0f
+            }
+        } catch (_: Throwable) {
+            0f
+        }
+        if (deg == 0f) return bmp
+        val m = Matrix().apply { postRotate(deg) }
+        val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+        if (rotated !== bmp) bmp.recycle()
+        return rotated
+    }
+}
 
 @Composable
 fun FujiBridgeRoot(
@@ -101,6 +188,7 @@ fun FujiBridgeRoot(
     onRefresh: () -> Unit,
     onBackupSettings: () -> Unit,
     onSelectFormat: (ImportFormatChoice) -> Unit,
+    onSelectSize: (ImportSizeChoice) -> Unit,
     onSelectScope: (Int?) -> Unit,
     onSelectTab: (AndroidNavTab) -> Unit,
 ) {
@@ -122,6 +210,7 @@ fun FujiBridgeRoot(
             onRefresh = onRefresh,
             onBackupSettings = onBackupSettings,
             onSelectFormat = onSelectFormat,
+            onSelectSize = onSelectSize,
             onSelectScope = onSelectScope,
             onSelectTab = onSelectTab,
         )
@@ -171,7 +260,7 @@ private fun RazrCoverScreen(
                 )
                 Spacer(Modifier.weight(1f))
                 Text(
-                    text = state.format.label,
+                    text = "${state.format.label}·${state.size.label}",
                     style = MaterialTheme.typography.labelSmall,
                     color = pal.accent,
                 )
@@ -253,10 +342,13 @@ private fun FullPhoneScreen(
     onRefresh: () -> Unit,
     onBackupSettings: () -> Unit,
     onSelectFormat: (ImportFormatChoice) -> Unit,
+    onSelectSize: (ImportSizeChoice) -> Unit,
     onSelectScope: (Int?) -> Unit,
     onSelectTab: (AndroidNavTab) -> Unit,
 ) {
     val pal = LocalFujiPalette.current
+    var viewerItem by remember { mutableStateOf<ImportedItemUi?>(null) }
+
     Scaffold(
         containerColor = pal.bg,
         bottomBar = {
@@ -326,16 +418,24 @@ private fun FullPhoneScreen(
                 onWakeAndImportWifi = onWakeAndImportWifi,
                 onCancel = onCancel,
                 onSelectFormat = onSelectFormat,
+                onSelectSize = onSelectSize,
                 onSelectScope = onSelectScope,
             )
 
             when (state.navTab) {
-                AndroidNavTab.PHOTOS -> ImportedList(state.imported)
+                AndroidNavTab.PHOTOS -> ImportedPhotoGrid(
+                    items = state.imported,
+                    onOpen = { viewerItem = it },
+                )
                 AndroidNavTab.RECIPES -> RecipesList(state.imported)
                 AndroidNavTab.BACKUP -> BackupPanel(state.backupSummary, state.busy, onBackupSettings)
                 AndroidNavTab.DIAGNOSTICS -> DiagnosticsLogList(state.logs)
             }
         }
+    }
+
+    viewerItem?.let { item ->
+        PhotoViewerDialog(item = item, onDismiss = { viewerItem = null })
     }
 }
 
@@ -346,6 +446,7 @@ private fun CameraCard(
     onWakeAndImportWifi: () -> Unit,
     onCancel: () -> Unit,
     onSelectFormat: (ImportFormatChoice) -> Unit,
+    onSelectSize: (ImportSizeChoice) -> Unit,
     onSelectScope: (Int?) -> Unit,
 ) {
     val pal = LocalFujiPalette.current
@@ -423,41 +524,56 @@ private fun CameraCard(
                 }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            // Row 1: Format (JPG / J+R / RAW) + Size (Orig / 3MP / XS)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 ImportFormatChoice.entries.forEach { choice ->
                     val selected = state.format == choice
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(if (selected) pal.surfaceElevated else pal.bg)
-                            .border(1.dp, if (selected) pal.accent else pal.border, RoundedCornerShape(6.dp))
-                            .clickable(enabled = !state.busy) { onSelectFormat(choice) }
-                            .padding(horizontal = 10.dp, vertical = 5.dp),
-                    ) {
-                        Text(
-                            text = choice.label,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = if (selected) pal.fgStrong else pal.fgMuted,
-                        )
-                    }
+                    ChipBox(
+                        label = choice.label,
+                        selected = selected,
+                        accentBorder = true,
+                        enabled = !state.busy,
+                        onClick = { onSelectFormat(choice) },
+                    )
                 }
                 Spacer(Modifier.weight(1f))
+                ImportSizeChoice.entries.forEach { choice ->
+                    val selected = state.size == choice
+                    ChipBox(
+                        label = choice.label,
+                        selected = selected,
+                        accentBorder = true,
+                        enabled = !state.busy,
+                        onClick = { onSelectSize(choice) },
+                    )
+                }
+            }
+
+            // Row 2: Scope count (Latest 5 / 25 / 100 / All)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "Latest",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = pal.fgSubtle,
+                )
+                Spacer(Modifier.width(2.dp))
                 listOf(5 to "5", 25 to "25", 100 to "100", null to "All").forEach { (scope, label) ->
                     val selected = state.latestScope == scope
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(if (selected) pal.surfaceElevated else pal.bg)
-                            .border(1.dp, if (selected) pal.fgMuted else pal.border, RoundedCornerShape(6.dp))
-                            .clickable(enabled = !state.busy) { onSelectScope(scope) }
-                            .padding(horizontal = 9.dp, vertical = 5.dp),
-                    ) {
-                        Text(
-                            text = label,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (selected) pal.fgStrong else pal.fgMuted,
-                        )
-                    }
+                    ChipBox(
+                        label = label,
+                        selected = selected,
+                        accentBorder = false,
+                        enabled = !state.busy,
+                        onClick = { onSelectScope(scope) },
+                    )
+                }
+                Spacer(Modifier.weight(1f))
+                if (state.size != ImportSizeChoice.ORIGINAL) {
+                    Text(
+                        text = "Wi-Fi resize",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = pal.accent,
+                    )
                 }
             }
 
@@ -504,7 +620,39 @@ private fun CameraCard(
 }
 
 @Composable
-private fun ImportedList(items: List<ImportedItemUi>) {
+private fun ChipBox(
+    label: String,
+    selected: Boolean,
+    accentBorder: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    val pal = LocalFujiPalette.current
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(if (selected) pal.surfaceElevated else pal.bg)
+            .border(
+                1.dp,
+                if (selected) (if (accentBorder) pal.accent else pal.fgMuted) else pal.border,
+                RoundedCornerShape(6.dp),
+            )
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 9.dp, vertical = 5.dp),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = if (selected) pal.fgStrong else pal.fgMuted,
+        )
+    }
+}
+
+@Composable
+private fun ImportedPhotoGrid(
+    items: List<ImportedItemUi>,
+    onOpen: (ImportedItemUi) -> Unit,
+) {
     val pal = LocalFujiPalette.current
     if (items.isEmpty()) {
         Text(
@@ -514,36 +662,215 @@ private fun ImportedList(items: List<ImportedItemUi>) {
         )
         return
     }
-    LazyColumn(
+    LazyVerticalGrid(
+        columns = GridCells.Fixed(2),
         verticalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
         contentPadding = PaddingValues(bottom = 12.dp),
     ) {
         items(items, key = { it.stem }) { item ->
-            Row(
+            PhotoGridTile(item = item, onClick = { onOpen(item) })
+        }
+    }
+}
+
+@Composable
+private fun PhotoGridTile(
+    item: ImportedItemUi,
+    onClick: () -> Unit,
+) {
+    val pal = LocalFujiPalette.current
+    var thumb by remember(item.previewPath) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(item.previewPath) {
+        thumb = item.previewPath?.let { ThumbCache.load(it, maxDimPx = 480) }
+    }
+
+    val badge = when {
+        item.hasVideo -> "MOV"
+        item.hasJpeg && item.hasRaw -> "J+R"
+        item.hasRaw -> "RAW"
+        else -> "JPG"
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(pal.surface)
+            .border(1.dp, pal.border, RoundedCornerShape(8.dp))
+            .clickable(onClick = onClick),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(3f / 2f)
+                .background(pal.surfaceElevated),
+            contentAlignment = Alignment.Center,
+        ) {
+            val bmp = thumb
+            if (bmp != null) {
+                Image(
+                    bitmap = bmp,
+                    contentDescription = item.stem,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else if (item.hasVideo) {
+                Icon(
+                    imageVector = Icons.Rounded.Movie,
+                    contentDescription = "Video",
+                    tint = pal.fgMuted,
+                    modifier = Modifier.size(32.dp),
+                )
+            } else {
+                Text(
+                    text = badge,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = pal.fgSubtle,
+                )
+            }
+
+            Box(
                 modifier = Modifier
-                    .fillMaxWidth()
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp)
                     .clip(RoundedCornerShape(4.dp))
-                    .background(pal.surface)
-                    .border(1.dp, pal.border, RoundedCornerShape(4.dp))
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                    .background(Color.Black.copy(alpha = 0.65f))
+                    .padding(horizontal = 5.dp, vertical = 2.dp),
+            ) {
+                Text(
+                    text = badge,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (item.hasRaw) pal.accent else Color.White,
+                )
+            }
+        }
+
+        Column(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = item.stem,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = pal.fgStrong,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = item.sizeLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = pal.fgSubtle,
+                )
+            }
+            if (item.film.isNotEmpty()) {
+                Text(
+                    text = item.film,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = pal.fgMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PhotoViewerDialog(
+    item: ImportedItemUi,
+    onDismiss: () -> Unit,
+) {
+    val pal = LocalFujiPalette.current
+    var fullBmp by remember(item.previewPath) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(item.previewPath) {
+        fullBmp = item.previewPath?.let { ThumbCache.load(it, maxDimPx = 1600) }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(pal.bg)
+                .statusBarsPadding()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(item.stem, style = MaterialTheme.typography.labelMedium, color = pal.fgStrong)
-                    if (item.film.isNotEmpty()) {
-                        Text(item.film, style = MaterialTheme.typography.bodyMedium, color = pal.fgMuted)
+                    Text(item.stem, style = MaterialTheme.typography.headlineSmall, color = pal.fgStrong)
+                    Text(
+                        text = listOfNotNull(
+                            item.film.takeIf { it.isNotEmpty() },
+                            item.sizeLabel,
+                        ).joinToString(" · "),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = pal.fgMuted,
+                    )
+                }
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Rounded.Close, contentDescription = "Close", tint = pal.fgStrong)
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color.Black),
+                contentAlignment = Alignment.Center,
+            ) {
+                val bmp = fullBmp
+                if (bmp != null) {
+                    Image(
+                        bitmap = bmp,
+                        contentDescription = item.stem,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else {
+                    Text(
+                        text = if (item.hasVideo) "Video saved to Movies/Fuji Bridge" else "Loading preview...",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = pal.fgMuted,
+                    )
+                }
+            }
+
+            if (item.recipeText.isNotEmpty()) {
+                Surface(
+                    color = pal.surface,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, pal.border),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .padding(12.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = "Fujifilm Recipe (MakerNote 0x927C)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = pal.accent,
+                        )
+                        Text(
+                            text = item.recipeText,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = pal.fg,
+                        )
                     }
                 }
-                val badge = when {
-                    item.hasJpeg && item.hasRaw -> "J+R"
-                    item.hasRaw -> "RAW"
-                    else -> "JPG"
-                }
-                Text(
-                    text = "$badge · ${item.sizeLabel}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (item.hasRaw) pal.accent else pal.fgMuted,
-                )
             }
         }
     }

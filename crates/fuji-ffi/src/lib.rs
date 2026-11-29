@@ -282,7 +282,7 @@ pub async fn import_over_wifi(
     save_dir: String,
     latest: Option<u32>,
     format: String,
-    resized_small: bool,
+    size: String,
     only_handles: Option<Vec<u32>>,
     cancel: Option<Arc<FfiCancelToken>>,
     listener: Option<Arc<dyn AndroidProgressListener>>,
@@ -297,11 +297,7 @@ pub async fn import_over_wifi(
         Some(PathBuf::from(save_dir)),
         latest.map(|n| n as usize),
         parse_format(&format),
-        if resized_small {
-            ImportSize::Small
-        } else {
-            ImportSize::Original
-        },
+        parse_size(&size),
         only_handles,
         false,
         cancel,
@@ -372,6 +368,14 @@ fn parse_format(s: &str) -> ImportFormat {
         "jpg_only" => ImportFormat::JpgOnly,
         "raw_only" => ImportFormat::RawOnly,
         _ => ImportFormat::JpgAndRaw,
+    }
+}
+
+fn parse_size(s: &str) -> ImportSize {
+    match s {
+        "small" => ImportSize::Small,
+        "extra_small" => ImportSize::ExtraSmall,
+        _ => ImportSize::Original,
     }
 }
 
