@@ -261,7 +261,7 @@ def folioHubUrl : IO String := do
     if !clean.isEmpty then
       return if clean.endsWith "/" then (clean.dropEnd 1).toString else clean
   | none => pure ()
-  return "http://10.88.0.1:8742"
+  return "http://10.88.50.30:8742"
 
 def folioSocketPath : IO String := do
   match ← IO.getEnv "FOLIO_SOCKET" with

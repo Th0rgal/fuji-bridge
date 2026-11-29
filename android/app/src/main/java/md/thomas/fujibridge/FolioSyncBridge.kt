@@ -42,7 +42,7 @@ object FolioSyncBridge {
     private const val KEY_UPLOADED_SHAS = "uploaded_shas"
     private const val KEY_PENDING_LIKES_JSON = "pending_likes_json"
 
-    const val DEFAULT_HUB_URL = "http://10.88.0.1:8742"
+    const val DEFAULT_HUB_URL = "http://10.88.50.30:8742"
     const val FOLIO_PACKAGE = "md.th0rgal.foliophotos"
     const val ACTION_FAVORITE_SYNCED = "md.th0rgal.foliophotos.ACTION_FAVORITE_SYNCED"
     const val DEVICE_ID = "razr-fuji-bridge"
