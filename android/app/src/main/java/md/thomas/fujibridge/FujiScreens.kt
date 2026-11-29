@@ -1,18 +1,41 @@
 package md.thomas.fujibridge
 
+import android.content.ContentUris
+import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
+import android.os.Build
+import android.provider.MediaStore
 import android.util.LruCache
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -20,6 +43,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -27,18 +51,21 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ChevronLeft
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SettingsBackupRestore
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Tune
@@ -60,22 +87,36 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.unit.sp
+import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.HazeStyle
+import dev.chrisbanes.haze.HazeTint
+import dev.chrisbanes.haze.hazeEffect
+import dev.chrisbanes.haze.hazeSource
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 enum class AndroidNavTab(val label: String, val icon: ImageVector) {
     PHOTOS("Photos", Icons.Rounded.PhotoLibrary),
@@ -130,7 +171,7 @@ data class FujiUiState(
 )
 
 private object ThumbCache {
-    private val cache = object : LruCache<String, ImageBitmap>(48) {}
+    private val cache = object : LruCache<String, ImageBitmap>(56) {}
 
     suspend fun load(path: String, maxDimPx: Int): ImageBitmap? {
         val key = "$path@$maxDimPx"
@@ -147,7 +188,7 @@ private object ThumbCache {
                 }
                 val opts = BitmapFactory.Options().apply {
                     inSampleSize = sample
-                    inPreferredConfig = Bitmap.Config.RGB_565
+                    inPreferredConfig = if (maxDimPx >= 1200) Bitmap.Config.ARGB_8888 else Bitmap.Config.RGB_565
                 }
                 val raw = BitmapFactory.decodeFile(path, opts) ?: return@withContext null
                 val oriented = applyExifOrientation(path, raw)
@@ -177,6 +218,40 @@ private object ThumbCache {
         if (rotated !== bmp) bmp.recycle()
         return rotated
     }
+}
+
+private fun shareImportedItem(context: Context, item: ImportedItemUi) {
+    val fileName = item.previewPath?.let { File(it).name } ?: "${item.stem}.JPG"
+    val collection = if (item.hasVideo) {
+        MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+    } else {
+        MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+    }
+    val mime = if (item.hasVideo) "video/*" else "image/jpeg"
+    val uri = try {
+        context.contentResolver.query(
+            collection,
+            arrayOf(MediaStore.MediaColumns._ID),
+            "${MediaStore.MediaColumns.DISPLAY_NAME} = ?",
+            arrayOf(fileName),
+            "${MediaStore.MediaColumns.DATE_ADDED} DESC",
+        )?.use { c ->
+            if (c.moveToFirst()) {
+                ContentUris.withAppendedId(collection, c.getLong(0))
+            } else {
+                null
+            }
+        }
+    } catch (_: Throwable) {
+        null
+    } ?: return
+
+    val send = Intent(Intent.ACTION_SEND).apply {
+        type = mime
+        putExtra(Intent.EXTRA_STREAM, uri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    context.startActivity(Intent.createChooser(send, item.stem))
 }
 
 @Composable
@@ -347,11 +422,13 @@ private fun FullPhoneScreen(
     onSelectTab: (AndroidNavTab) -> Unit,
 ) {
     val pal = LocalFujiPalette.current
-    var viewerItem by remember { mutableStateOf<ImportedItemUi?>(null) }
+    var viewerStartIndex by remember { mutableStateOf<Int?>(null) }
+    var lastViewerIndex by remember { mutableStateOf(0) }
 
-    Scaffold(
-        containerColor = pal.bg,
-        bottomBar = {
+    Box(modifier = Modifier.fillMaxSize()) {
+        Scaffold(
+            containerColor = pal.bg,
+            bottomBar = {
             NavigationBar(
                 containerColor = pal.surface,
                 tonalElevation = 0.dp,
@@ -425,17 +502,33 @@ private fun FullPhoneScreen(
             when (state.navTab) {
                 AndroidNavTab.PHOTOS -> ImportedPhotoGrid(
                     items = state.imported,
-                    onOpen = { viewerItem = it },
+                    onOpenIndex = { idx ->
+                        lastViewerIndex = idx
+                        viewerStartIndex = idx
+                    },
                 )
                 AndroidNavTab.RECIPES -> RecipesList(state.imported)
                 AndroidNavTab.BACKUP -> BackupPanel(state.backupSummary, state.busy, onBackupSettings)
                 AndroidNavTab.DIAGNOSTICS -> DiagnosticsLogList(state.logs)
             }
+            }
         }
-    }
 
-    viewerItem?.let { item ->
-        PhotoViewerDialog(item = item, onDismiss = { viewerItem = null })
+        AnimatedVisibility(
+            visible = viewerStartIndex != null && state.imported.isNotEmpty(),
+            enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.96f, animationSpec = tween(220)),
+            exit = fadeOut(tween(160)) + scaleOut(targetScale = 0.96f, animationSpec = tween(180)),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            val startIdx = (viewerStartIndex ?: lastViewerIndex).coerceIn(0, (state.imported.lastIndex).coerceAtLeast(0))
+            if (state.imported.isNotEmpty()) {
+                FrostedPhotoPagerOverlay(
+                    items = state.imported,
+                    initialIndex = startIdx,
+                    onDismiss = { viewerStartIndex = null },
+                )
+            }
+        }
     }
 }
 
@@ -524,13 +617,11 @@ private fun CameraCard(
                 }
             }
 
-            // Row 1: Format (JPG / J+R / RAW) + Size (Orig / 3MP / XS)
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 ImportFormatChoice.entries.forEach { choice ->
-                    val selected = state.format == choice
                     ChipBox(
                         label = choice.label,
-                        selected = selected,
+                        selected = state.format == choice,
                         accentBorder = true,
                         enabled = !state.busy,
                         onClick = { onSelectFormat(choice) },
@@ -538,10 +629,9 @@ private fun CameraCard(
                 }
                 Spacer(Modifier.weight(1f))
                 ImportSizeChoice.entries.forEach { choice ->
-                    val selected = state.size == choice
                     ChipBox(
                         label = choice.label,
-                        selected = selected,
+                        selected = state.size == choice,
                         accentBorder = true,
                         enabled = !state.busy,
                         onClick = { onSelectSize(choice) },
@@ -549,7 +639,6 @@ private fun CameraCard(
                 }
             }
 
-            // Row 2: Scope count (Latest 5 / 25 / 100 / All)
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     text = "Latest",
@@ -558,10 +647,9 @@ private fun CameraCard(
                 )
                 Spacer(Modifier.width(2.dp))
                 listOf(5 to "5", 25 to "25", 100 to "100", null to "All").forEach { (scope, label) ->
-                    val selected = state.latestScope == scope
                     ChipBox(
                         label = label,
-                        selected = selected,
+                        selected = state.latestScope == scope,
                         accentBorder = false,
                         enabled = !state.busy,
                         onClick = { onSelectScope(scope) },
@@ -651,7 +739,7 @@ private fun ChipBox(
 @Composable
 private fun ImportedPhotoGrid(
     items: List<ImportedItemUi>,
-    onOpen: (ImportedItemUi) -> Unit,
+    onOpenIndex: (Int) -> Unit,
 ) {
     val pal = LocalFujiPalette.current
     if (items.isEmpty()) {
@@ -668,8 +756,8 @@ private fun ImportedPhotoGrid(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         contentPadding = PaddingValues(bottom = 12.dp),
     ) {
-        items(items, key = { it.stem }) { item ->
-            PhotoGridTile(item = item, onClick = { onOpen(item) })
+        itemsIndexed(items, key = { _, it -> it.stem }) { index, item ->
+            PhotoGridTile(item = item, onClick = { onOpenIndex(index) })
         }
     }
 }
@@ -682,7 +770,7 @@ private fun PhotoGridTile(
     val pal = LocalFujiPalette.current
     var thumb by remember(item.previewPath) { mutableStateOf<ImageBitmap?>(null) }
     LaunchedEffect(item.previewPath) {
-        thumb = item.previewPath?.let { ThumbCache.load(it, maxDimPx = 480) }
+        thumb = item.previewPath?.let { ThumbCache.load(it, maxDimPx = 540) }
     }
 
     val badge = when {
@@ -692,84 +780,87 @@ private fun PhotoGridTile(
         else -> "JPG"
     }
 
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
-            .background(pal.surface)
-            .border(1.dp, pal.border, RoundedCornerShape(8.dp))
+            .aspectRatio(4f / 3f)
+            .clip(RoundedCornerShape(12.dp))
+            .background(pal.surfaceElevated)
+            .border(1.dp, Color(0xFFEAE5DC).copy(alpha = 0.14f), RoundedCornerShape(12.dp))
             .clickable(onClick = onClick),
     ) {
+        val bmp = thumb
+        if (bmp != null) {
+            Image(
+                bitmap = bmp,
+                contentDescription = item.stem,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else if (item.hasVideo) {
+            Icon(
+                imageVector = Icons.Rounded.Movie,
+                contentDescription = "Video",
+                tint = pal.fgMuted,
+                modifier = Modifier.align(Alignment.Center).size(32.dp),
+            )
+        } else {
+            Text(
+                text = badge,
+                style = MaterialTheme.typography.labelMedium,
+                color = pal.fgSubtle,
+                modifier = Modifier.align(Alignment.Center),
+            )
+        }
+
+        // Subtle bottom editorial gradient overlay
         Box(
             modifier = Modifier
+                .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .aspectRatio(3f / 2f)
-                .background(pal.surfaceElevated),
-            contentAlignment = Alignment.Center,
-        ) {
-            val bmp = thumb
-            if (bmp != null) {
-                Image(
-                    bitmap = bmp,
-                    contentDescription = item.stem,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            } else if (item.hasVideo) {
-                Icon(
-                    imageVector = Icons.Rounded.Movie,
-                    contentDescription = "Video",
-                    tint = pal.fgMuted,
-                    modifier = Modifier.size(32.dp),
-                )
-            } else {
-                Text(
-                    text = badge,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = pal.fgSubtle,
-                )
-            }
+                .height(54.dp)
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(Color.Transparent, Color(0xCC0D0C0B)),
+                    ),
+                ),
+        )
 
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(6.dp)
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(Color.Black.copy(alpha = 0.65f))
-                    .padding(horizontal = 5.dp, vertical = 2.dp),
-            ) {
-                Text(
-                    text = badge,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (item.hasRaw) pal.accent else Color.White,
-                )
-            }
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(7.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .background(Color(0x99131110))
+                .border(0.75.dp, Color(0xFFEAE5DC).copy(alpha = 0.22f), RoundedCornerShape(999.dp))
+                .padding(horizontal = 6.dp, vertical = 2.dp),
+        ) {
+            Text(
+                text = badge,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (item.hasRaw) pal.accent else Color(0xFFF4F4F5),
+            )
         }
 
         Column(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .fillMaxWidth()
+                .padding(horizontal = 9.dp, vertical = 7.dp),
+            verticalArrangement = Arrangement.spacedBy(1.dp),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = item.stem,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = pal.fgStrong,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    text = item.sizeLabel,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = pal.fgSubtle,
-                )
-            }
+            Text(
+                text = item.stem,
+                style = MaterialTheme.typography.labelMedium,
+                color = Color(0xFFF4F4F5),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
             if (item.film.isNotEmpty()) {
                 Text(
                     text = item.film,
                     style = MaterialTheme.typography.labelSmall,
-                    color = pal.fgMuted,
+                    color = Color(0xFFD2CBC0),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -778,100 +869,444 @@ private fun PhotoGridTile(
     }
 }
 
+/**
+ * Full-bleed Monolith-inspired frosted-glass swipeable photo viewer:
+ * - Ambient blurred photo backdrop (no harsh black letterbox bars)
+ * - Smooth HorizontalPager across all imported frames (plus double-tap zoom)
+ * - Real-time Haze frosted-glass floating pills for header, close, recipe card, and share
+ * - Tap photo to toggle distraction-free view
+ */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun PhotoViewerDialog(
-    item: ImportedItemUi,
+private fun FrostedPhotoPagerOverlay(
+    items: List<ImportedItemUi>,
+    initialIndex: Int,
     onDismiss: () -> Unit,
 ) {
-    val pal = LocalFujiPalette.current
-    var fullBmp by remember(item.previewPath) { mutableStateOf<ImageBitmap?>(null) }
-    LaunchedEffect(item.previewPath) {
-        fullBmp = item.previewPath?.let { ThumbCache.load(it, maxDimPx = 1600) }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val pagerState = rememberPagerState(initialPage = initialIndex, pageCount = { items.size })
+    val hazeState = remember { HazeState() }
+
+    BackHandler(onBack = onDismiss)
+
+    var chromeVisible by remember { mutableStateOf(true) }
+    var recipeExpanded by remember { mutableStateOf(false) }
+
+    val currentItem = items[pagerState.currentPage.coerceIn(0, items.lastIndex)]
+    var ambientBmp by remember { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(currentItem.previewPath) {
+        ambientBmp = currentItem.previewPath?.let { ThumbCache.load(it, maxDimPx = 320) }
     }
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF0A0A0B)),
     ) {
-        Column(
+        // Source layer blurred in real time by all floating Haze frosted-glass pills
+        Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(pal.bg)
-                .statusBarsPadding()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+                .hazeSource(state = hazeState),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(item.stem, style = MaterialTheme.typography.headlineSmall, color = pal.fgStrong)
-                    Text(
-                        text = listOfNotNull(
-                            item.film.takeIf { it.isNotEmpty() },
-                            item.sizeLabel,
-                        ).joinToString(" · "),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = pal.fgMuted,
-                    )
-                }
-                IconButton(onClick = onDismiss) {
-                    Icon(Icons.Rounded.Close, contentDescription = "Close", tint = pal.fgStrong)
-                }
-            }
-
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(Color.Black),
-                contentAlignment = Alignment.Center,
-            ) {
-                val bmp = fullBmp
-                if (bmp != null) {
-                    Image(
-                        bitmap = bmp,
-                        contentDescription = item.stem,
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                } else {
-                    Text(
-                        text = if (item.hasVideo) "Video saved to Movies/Fuji Bridge" else "Loading preview...",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = pal.fgMuted,
-                    )
-                }
-            }
-
-            if (item.recipeText.isNotEmpty()) {
-                Surface(
-                    color = pal.surface,
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, pal.border),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .padding(12.dp)
-                            .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Text(
-                            text = "Fujifilm Recipe (MakerNote 0x927C)",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = pal.accent,
+            // Soft ambient blurred photo fill behind the image (Monolith wallpaper aesthetic)
+            Crossfade(
+                targetState = ambientBmp,
+                animationSpec = tween(280),
+                label = "ambientBg",
+                modifier = Modifier.fillMaxSize(),
+            ) { bg ->
+                if (bg != null) {
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        Image(
+                            bitmap = bg,
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .blur(56.dp),
                         )
-                        Text(
-                            text = item.recipeText,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = pal.fg,
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color(0xFF09090B).copy(alpha = 0.56f)),
                         )
                     }
                 }
             }
+
+            HorizontalPager(
+                state = pagerState,
+                beyondViewportPageCount = 1,
+                pageSpacing = 16.dp,
+                modifier = Modifier.fillMaxSize(),
+            ) { page ->
+                val pageItem = items[page]
+                var fullBmp by remember(pageItem.previewPath) { mutableStateOf<ImageBitmap?>(null) }
+                var zoomed by remember(page) { mutableStateOf(false) }
+                val scale by animateFloatAsState(
+                    targetValue = if (zoomed) 2.2f else 1f,
+                    animationSpec = spring(
+                        dampingRatio = Spring.DampingRatioNoBouncy,
+                        stiffness = Spring.StiffnessMediumLow,
+                    ),
+                    label = "photoZoom",
+                )
+
+                    LaunchedEffect(pageItem.previewPath) {
+                        fullBmp = pageItem.previewPath?.let { ThumbCache.load(it, maxDimPx = 1800) }
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInput(page) {
+                                detectTapGestures(
+                                    onTap = { chromeVisible = !chromeVisible },
+                                    onDoubleTap = { zoomed = !zoomed },
+                                )
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        val bmp = fullBmp
+                        if (bmp != null) {
+                            Image(
+                                bitmap = bmp,
+                                contentDescription = pageItem.stem,
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .graphicsLayer {
+                                        scaleX = scale
+                                        scaleY = scale
+                                    },
+                            )
+                        } else {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                if (pageItem.hasVideo) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Movie,
+                                        contentDescription = null,
+                                        tint = Color(0xFFD2CBC0),
+                                        modifier = Modifier.size(44.dp),
+                                    )
+                                }
+                                Text(
+                                    text = if (pageItem.hasVideo) "Video saved to Movies/Fuji Bridge" else "Loading frame…",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = Color(0xFFD2CBC0),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Floating Top Frosted-Glass Chrome
+            AnimatedVisibility(
+                visible = chromeVisible,
+                enter = fadeIn() + slideInVertically { -it / 2 },
+                exit = fadeOut() + slideOutVertically { -it / 2 },
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    FrostedGlassPill(hazeState = hazeState) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = currentItem.stem,
+                                color = Color(0xFFF4F4F5),
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = "${pagerState.currentPage + 1}/${items.size}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color(0xFFD2CBC0),
+                            )
+                            val badge = when {
+                                currentItem.hasVideo -> "MOV"
+                                currentItem.hasJpeg && currentItem.hasRaw -> "J+R"
+                                currentItem.hasRaw -> "RAW"
+                                else -> "JPG"
+                            }
+                            Text(
+                                text = badge,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color(0xFF86AEE4),
+                            )
+                        }
+                    }
+
+                    FrostedCircleButton(
+                        hazeState = hazeState,
+                        icon = Icons.Rounded.Close,
+                        contentDescription = "Close",
+                        onClick = onDismiss,
+                    )
+                }
+            }
+
+            // Subtle floating Prev / Next buttons on left/right edges when multiple photos exist
+            AnimatedVisibility(
+                visible = chromeVisible && items.size > 1,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (pagerState.currentPage > 0) {
+                        FrostedCircleButton(
+                            hazeState = hazeState,
+                            icon = Icons.Rounded.ChevronLeft,
+                            contentDescription = "Previous photo",
+                            size = 38.dp,
+                            onClick = {
+                                scope.launch {
+                                    pagerState.animateScrollToPage(pagerState.currentPage - 1)
+                                }
+                            },
+                        )
+                    } else {
+                        Spacer(Modifier.size(38.dp))
+                    }
+
+                    if (pagerState.currentPage < items.lastIndex) {
+                        FrostedCircleButton(
+                            hazeState = hazeState,
+                            icon = Icons.Rounded.ChevronRight,
+                            contentDescription = "Next photo",
+                            size = 38.dp,
+                            onClick = {
+                                scope.launch {
+                                    pagerState.animateScrollToPage(pagerState.currentPage + 1)
+                                }
+                            },
+                        )
+                    } else {
+                        Spacer(Modifier.size(38.dp))
+                    }
+                }
+            }
+
+            // Floating Bottom Frosted-Glass Recipe Card + Action Dock (clear of nav bar!)
+            AnimatedVisibility(
+                visible = chromeVisible,
+                enter = fadeIn() + slideInVertically { it / 2 },
+                exit = fadeOut() + slideOutVertically { it / 2 },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .animateContentSize(
+                            animationSpec = spring(
+                                dampingRatio = Spring.DampingRatioNoBouncy,
+                                stiffness = Spring.StiffnessMediumLow,
+                            ),
+                        ),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    if (recipeExpanded && currentItem.recipeText.isNotEmpty()) {
+                        val tokens = remember(currentItem.recipeText) {
+                            currentItem.recipeText
+                                .split("·", "•")
+                                .map { it.trim() }
+                                .filter { it.isNotEmpty() }
+                        }
+                        FrostedGlassPill(
+                            hazeState = hazeState,
+                            cornerRadius = 22.dp,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = currentItem.film.ifEmpty { "Fujifilm Recipe" },
+                                        color = Color(0xFFF4F4F5),
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = "MAKERNOTE 0x927C",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color(0xFFD2CBC0),
+                                        letterSpacing = 0.6.sp,
+                                    )
+                                }
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    tokens.drop(if (currentItem.film.isNotEmpty() && tokens.firstOrNull().equals(currentItem.film, true)) 1 else 0)
+                                        .forEach { token ->
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(999.dp))
+                                                    .background(Color(0xFFEAE5DC).copy(alpha = 0.12f))
+                                                    .border(
+                                                        0.75.dp,
+                                                        Color(0xFFEAE5DC).copy(alpha = 0.20f),
+                                                        RoundedCornerShape(999.dp),
+                                                    )
+                                                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                                            ) {
+                                                Text(
+                                                    text = token,
+                                                    color = Color(0xFFF0ECE4),
+                                                    fontSize = 11.5.sp,
+                                                )
+                                            }
+                                        }
+                                }
+                            }
+                        }
+                    }
+
+                    // Floating Monolith-style frosted dock bar
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        FrostedGlassPill(
+                            hazeState = hazeState,
+                            modifier = Modifier.clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                enabled = currentItem.recipeText.isNotEmpty(),
+                            ) {
+                                recipeExpanded = !recipeExpanded
+                            },
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Tune,
+                                    contentDescription = "Recipe",
+                                    tint = if (recipeExpanded) Color(0xFF86AEE4) else Color(0xFFF0ECE4),
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text(
+                                    text = currentItem.film.ifEmpty { currentItem.sizeLabel },
+                                    color = Color(0xFFF4F4F5),
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (currentItem.film.isNotEmpty()) {
+                                    Box(
+                                        modifier = Modifier
+                                            .width(1.dp)
+                                            .height(12.dp)
+                                            .background(Color(0xFFEAE5DC).copy(alpha = 0.25f)),
+                                    )
+                                    Text(
+                                        text = currentItem.sizeLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color(0xFFD2CBC0),
+                                    )
+                                }
+                            }
+                        }
+
+                        FrostedCircleButton(
+                            hazeState = hazeState,
+                            icon = Icons.Rounded.Share,
+                            contentDescription = "Share photo",
+                            onClick = { shareImportedItem(context, currentItem) },
+                        )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FrostedGlassPill(
+    hazeState: HazeState,
+    modifier: Modifier = Modifier,
+    cornerRadius: Dp = 999.dp,
+    content: @Composable () -> Unit,
+) {
+    val shape = RoundedCornerShape(cornerRadius)
+    val style = remember {
+        HazeStyle(
+            backgroundColor = Color(0xFF131110),
+            tint = HazeTint(Color(0xFF131110).copy(alpha = 0.56f)),
+            blurRadius = 24.dp,
+            noiseFactor = 0.04f,
+        )
+    }
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .hazeEffect(state = hazeState, style = style)
+            .border(1.dp, Color(0xFFEAE5DC).copy(alpha = 0.22f), shape),
+    ) {
+        content()
+    }
+}
+
+@Composable
+private fun FrostedCircleButton(
+    hazeState: HazeState,
+    icon: ImageVector,
+    contentDescription: String,
+    size: Dp = 42.dp,
+    onClick: () -> Unit,
+) {
+    FrostedGlassPill(
+        hazeState = hazeState,
+        cornerRadius = 999.dp,
+        modifier = Modifier
+            .size(size)
+            .clickable(onClick = onClick),
+    ) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = icon,
+                contentDescription = contentDescription,
+                tint = Color(0xFFF4F4F5),
+                modifier = Modifier.size(20.dp),
+            )
         }
     }
 }
