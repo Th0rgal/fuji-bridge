@@ -29,6 +29,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -75,11 +76,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -433,52 +430,24 @@ private fun FullPhoneScreen(
     onToggleLike: (ImportedItemUi) -> Unit,
 ) {
     val pal = LocalFujiPalette.current
+    val isDark = isSystemInDarkTheme()
+    val navHazeState = remember { HazeState() }
     var viewerStartIndex by remember { mutableStateOf<Int?>(null) }
     var lastViewerIndex by remember { mutableStateOf(0) }
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        Scaffold(
-            containerColor = pal.bg,
-            bottomBar = {
-            NavigationBar(
-                containerColor = pal.surface,
-                tonalElevation = 0.dp,
-            ) {
-                AndroidNavTab.entries.forEach { tab ->
-                    NavigationBarItem(
-                        selected = state.navTab == tab,
-                        onClick = { onSelectTab(tab) },
-                        icon = {
-                            Icon(
-                                imageVector = tab.icon,
-                                contentDescription = tab.label,
-                                modifier = Modifier.size(20.dp),
-                            )
-                        },
-                        label = {
-                            Text(
-                                text = tab.label,
-                                style = MaterialTheme.typography.labelSmall,
-                            )
-                        },
-                        colors = NavigationBarItemDefaults.colors(
-                            selectedIconColor = pal.fgStrong,
-                            selectedTextColor = pal.fgStrong,
-                            unselectedIconColor = pal.fgMuted,
-                            unselectedTextColor = pal.fgMuted,
-                            indicatorColor = pal.surfaceElevated,
-                        ),
-                    )
-                }
-            }
-        },
-    ) { innerPadding ->
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(pal.bg),
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .hazeSource(state = navHazeState)
                 .statusBarsPadding()
-                .padding(innerPadding)
-                .padding(horizontal = 16.dp, vertical = 10.dp),
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 10.dp)
+                .padding(bottom = 78.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(
@@ -523,8 +492,20 @@ private fun FullPhoneScreen(
                 AndroidNavTab.BACKUP -> BackupPanel(state.backupSummary, state.busy, onBackupSettings)
                 AndroidNavTab.DIAGNOSTICS -> DiagnosticsLogList(state.logs)
             }
-            }
         }
+
+        // Folio-style floating frosted-glass bottom pill island
+        FujiBottomPillBar(
+            activeTab = state.navTab,
+            photoCount = state.imported.size,
+            isDark = isDark,
+            hazeState = navHazeState,
+            onSelectTab = onSelectTab,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(bottom = 14.dp),
+        )
 
         AnimatedVisibility(
             visible = viewerStartIndex != null && state.imported.isNotEmpty(),
@@ -542,6 +523,107 @@ private fun FullPhoneScreen(
                     onToggleLike = onToggleLike,
                     onDismiss = { viewerStartIndex = null },
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FujiBottomPillBar(
+    activeTab: AndroidNavTab,
+    photoCount: Int,
+    isDark: Boolean,
+    hazeState: HazeState,
+    onSelectTab: (AndroidNavTab) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val pal = LocalFujiPalette.current
+    val shape = RoundedCornerShape(999.dp)
+    val glassBg = if (isDark) Color(0xFF161413) else Color(0xFFFBFAF6)
+    val glassTint = if (isDark) glassBg.copy(alpha = 0.52f) else glassBg.copy(alpha = 0.70f)
+    val borderColor = if (isDark) {
+        Color(0xFFEAE5DC).copy(alpha = 0.20f)
+    } else {
+        Color(0xFF171614).copy(alpha = 0.12f)
+    }
+    val selectedBg = if (isDark) {
+        Color(0xFFEAE5DC).copy(alpha = 0.14f)
+    } else {
+        Color(0xFF171614).copy(alpha = 0.08f)
+    }
+    val selectedBorder = if (isDark) {
+        Color(0xFFEAE5DC).copy(alpha = 0.18f)
+    } else {
+        Color(0xFF171614).copy(alpha = 0.10f)
+    }
+    val style = remember(isDark) {
+        HazeStyle(
+            backgroundColor = glassBg,
+            tint = HazeTint(glassTint),
+            blurRadius = 22.dp,
+            noiseFactor = if (isDark) 0.03f else 0.02f,
+        )
+    }
+
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .hazeEffect(state = hazeState, style = style)
+            .border(0.75.dp, borderColor, shape),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 5.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            AndroidNavTab.entries.forEach { tab ->
+                val selected = activeTab == tab
+                val fg = when {
+                    selected -> pal.fgStrong
+                    isDark -> Color(0xFFD2CBC0).copy(alpha = 0.72f)
+                    else -> pal.fgMuted
+                }
+                Row(
+                    modifier = Modifier
+                        .clip(shape)
+                        .then(
+                            if (selected) {
+                                Modifier
+                                    .background(selectedBg)
+                                    .border(0.5.dp, selectedBorder, shape)
+                            } else {
+                                Modifier
+                            },
+                        )
+                        .orbPressClickable { onSelectTab(tab) }
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Icon(
+                        imageVector = tab.icon,
+                        contentDescription = tab.label,
+                        tint = fg,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = tab.label,
+                        fontFamily = FujiBodySans,
+                        fontSize = 12.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        color = fg,
+                        maxLines = 1,
+                    )
+                    if (tab == AndroidNavTab.PHOTOS && photoCount > 0) {
+                        Text(
+                            text = photoCount.toString(),
+                            fontFamily = FujiMono,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = fg.copy(alpha = 0.72f),
+                        )
+                    }
+                }
             }
         }
     }
