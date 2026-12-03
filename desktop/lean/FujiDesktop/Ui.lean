@@ -121,7 +121,7 @@ private def drawButton (b : Builder) (font : Text.FontHandle) (id : EntityId)
 
 def paletteActions : List (String × String) :=
   [ ("Scan Camera (USB)", "S")
-  , ("Import Latest 25", "I")
+  , ("Import Selected / All", "I")
   , ("Import All New", "Shift+I")
   , ("Connect Camera via BLE -> Wi-Fi", "W")
   , ("Switch Tab: Camera", "1")
@@ -229,20 +229,31 @@ def buildFrame (rt : Runtime.RuntimeState FujiState) :
     b ← drawPill b rt.monoFont idFmtRaw (cardX + 14 + 2 * (fmtW + 6)) fmtY fmtW 26 "RAW"
           (st.format == .rawOnly) (hov == some idFmtRaw) pal.bg activePillBg hoverBg cardBorder pal.fgMuted pal.fgStrong 11
 
-    -- Primary CTA: Scan Camera / Stop
+    -- Primary CTA: Import Selected (even while previews stream!) / Stop / Scan Camera
     let ctaY := cardY + 146
-    if st.camera.busy then
-      b ← drawButton b rt.semiboldFont idBtnStop (cardX + 14) ctaY (cardW - 28) 36 "Stop Transfer"
+    let selCount := st.selectedIds.length
+    if st.tab == .camera && selCount > 0 then
+      b ← drawButton b rt.semiboldFont idBtnImport (cardX + 14) ctaY (cardW - 28) 36
+            s!"Import Selected ({selCount})"
+            (hov == some idBtnImport) pal.accent pal.accent 0 0x0B0B0CFF 13 8
+    else if st.camera.busy then
+      b ← drawButton b rt.semiboldFont idBtnStop (cardX + 14) ctaY (cardW - 28) 36
+            (if st.previewRunning then "Stop Preview Scan" else "Stop Transfer")
             (hov == some idBtnStop) pal.bad pal.bad 0 0xFFFFFFFF 13 8
     else
       b ← drawButton b rt.semiboldFont idBtnScanUsb (cardX + 14) ctaY (cardW - 28) 36 "Scan Camera Card"
             (hov == some idBtnScanUsb) primaryBtnBg primaryBtnHov 0 primaryBtnFg 13 8
 
-    -- Secondary CTAs: Import New + BLE->Wi-Fi
+    -- Secondary CTAs: Import All (or Stop when previewing with selection) + BLE Wi-Fi
     let secY := cardY + 190
     let halfW := (cardW - 28 - 8) / 2
-    b ← drawButton b rt.primaryFont idBtnImport (cardX + 14) secY halfW 34 "Import 25"
-          (hov == some idBtnImport) pal.surfaceElevated hoverBg cardBorder pal.fgStrong 12 8
+    if st.tab == .camera && selCount > 0 then
+      b ← drawButton b rt.primaryFont idBtnStop (cardX + 14) secY halfW 34
+            (if st.previewRunning then "Stop Scan" else "Clear Sel")
+            (hov == some idBtnStop) pal.surfaceElevated hoverBg cardBorder pal.fgMuted 12 8
+    else
+      b ← drawButton b rt.primaryFont idBtnImport (cardX + 14) secY halfW 34 "Import All"
+            (hov == some idBtnImport) pal.surfaceElevated hoverBg cardBorder pal.fgStrong 12 8
     b ← drawButton b rt.primaryFont idBtnBleWifi (cardX + 14 + halfW + 8) secY halfW 34 "BLE Wi-Fi"
           (hov == some idBtnBleWifi) pal.surfaceElevated hoverBg cardBorder pal.fgMuted 12 8
 
@@ -384,9 +395,11 @@ def buildFrame (rt : Runtime.RuntimeState FujiState) :
           | none =>
             b := pushQuad b tx ty tw th pal.surfaceElevated pal.photoCornerPx 1 cardBorder
 
-          -- Selection or hover crisp outline
+          -- Selection or hover crisp outline + Folio-consistent blue checkmark badge
           if isSel then
             b := pushQuad b tx ty tw th 0 pal.photoCornerPx 2 pal.accent
+            b := pushQuad b (tx + tw - 28) (ty + 8) 20 20 pal.accent 10 1 0xFFFFFFFF
+            b ← drawText b rt.semiboldFont 11 (tx + tw - 22) (ty + 22) 0xFFFFFFFF "✓"
           else if isHov then
             b := pushQuad b tx ty tw th 0 pal.photoCornerPx 1 pal.fgStrong
 
@@ -401,14 +414,14 @@ def buildFrame (rt : Runtime.RuntimeState FujiState) :
             let liked := isTileLiked st t
             let badge := t.badge
             if liked then
-              b := pushQuad b (tx + 8) (ty + 8) 22 18 0x141414CC 4
-              b ← drawText b rt.primaryFont 11 (tx + 14) (ty + 21) pal.amber "★"
+              b := pushQuad b (tx + 8) (ty + 8) 22 20 0x141414CC 10
+              b ← drawText b rt.primaryFont 11 (tx + 14) (ty + 22) 0xEF7F8BFF "♥"
             if !badge.isEmpty then
               let badgeX := if liked then tx + 34 else tx + 8
-              b := pushQuad b badgeX (ty + 8) 34 18 0x141414CC 4
+              b := pushQuad b badgeX (ty + 8) 34 18 0x141414CC 5
               b ← drawText b rt.monoFont 10 (badgeX + 6) (ty + 21) pal.accent badge
-            if t.archivedB2 then
-              b := pushQuad b (tx + tw - 30) (ty + 8) 22 18 0x141414CC 4
+            if t.archivedB2 && !isSel then
+              b := pushQuad b (tx + tw - 30) (ty + 8) 22 18 0x141414CC 5
               b ← drawText b rt.monoFont 10 (tx + tw - 26) (ty + 21) pal.good "B2"
 
             -- Subtle caption pill at bottom-left on hover or when placeholder

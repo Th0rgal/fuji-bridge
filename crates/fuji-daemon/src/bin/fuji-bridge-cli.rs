@@ -61,16 +61,23 @@ struct Cli {
 enum UiCmd {
     Status,
     Library {
-        #[arg(long, default_value_t = 72)]
+        #[arg(long, default_value_t = 5000)]
         limit: usize,
     },
     Recipes,
     Browse {
         #[arg(long, default_value = "auto")]
         transport: String,
-        #[arg(long, default_value_t = 48)]
-        latest: usize,
+        #[arg(long)]
+        latest: Option<usize>,
     },
+    BrowseStart {
+        #[arg(long, default_value = "auto")]
+        transport: String,
+        #[arg(long)]
+        latest: Option<usize>,
+    },
+    CardPreviews,
     Import {
         #[arg(long, default_value = "auto")]
         transport: String,
@@ -78,6 +85,8 @@ enum UiCmd {
         format: String,
         #[arg(long)]
         latest: Option<usize>,
+        #[arg(long)]
+        only: Option<String>,
     },
     Inspect {
         #[arg(long)]
@@ -413,11 +422,88 @@ async fn handle_ui(action: UiCmd, cfg: &Config) -> Result<(), Box<dyn std::error
                 }
             }
         }
+        UiCmd::BrowseStart { transport, latest } => {
+            let v = call_daemon_or_local(
+                cfg,
+                "browse_start",
+                serde_json::json!({ "transport": transport, "latest": latest }),
+            )
+            .await?;
+            let started = v.get("started").and_then(|x| x.as_bool()).unwrap_or(false);
+            if started {
+                println!("STARTED");
+            } else {
+                return Err("failed to start preview scan".into());
+            }
+        }
+        UiCmd::CardPreviews => {
+            let v = call_daemon_or_local(cfg, "card_previews", serde_json::json!({})).await?;
+            let running = v
+                .get("preview_running")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let busy = v.get("busy").and_then(|x| x.as_bool()).unwrap_or(false);
+            let done = v.get("done").and_then(|x| x.as_u64()).unwrap_or(0);
+            let total = v.get("total").and_then(|x| x.as_u64()).unwrap_or(0);
+            let phase = v.get("phase").and_then(|x| x.as_str()).unwrap_or("Idle");
+            println!("META\tpreview_running\t{}", if running { 1 } else { 0 });
+            println!("META\tbusy\t{}", if busy { 1 } else { 0 });
+            println!("META\tdone\t{done}");
+            println!("META\ttotal\t{total}");
+            println!("META\tphase\t{}", sanitize(phase));
+            let thumbs = v.get("thumbs").and_then(|x| x.as_object());
+            if let Some(pairs) = v.get("pairs").and_then(|x| x.as_array()) {
+                for (idx, p) in pairs.iter().enumerate() {
+                    let stem = p.get("stem").and_then(|x| x.as_str()).unwrap_or("");
+                    let jh = p.get("jpeg_handle").and_then(|x| x.as_u64());
+                    let rh = p.get("raw_handle").and_then(|x| x.as_u64());
+                    let has_jpg = jh.is_some();
+                    let has_raw = rh.is_some();
+                    let handle = jh.or(rh).unwrap_or(0);
+                    let sz = p.get("jpeg_bytes").and_then(|x| x.as_u64()).unwrap_or(0)
+                        + p.get("raw_bytes").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let cap = p.get("captured").and_then(|x| x.as_str()).unwrap_or("");
+                    let thumb = thumbs.and_then(|m| {
+                        jh.and_then(|h| m.get(&h.to_string()))
+                            .or_else(|| rh.and_then(|h| m.get(&h.to_string())))
+                    });
+                    let tpath = thumb
+                        .and_then(|t| t.get("rgba_path"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("");
+                    let tw = thumb.and_then(|t| t.get("width")).and_then(|x| x.as_u64()).unwrap_or(0);
+                    let th = thumb.and_then(|t| t.get("height")).and_then(|x| x.as_u64()).unwrap_or(0);
+                    let w = if tw > 0 { tw } else { 6000 };
+                    let h = if th > 0 { th } else { 4000 };
+                    println!(
+                        "TILE\t{}\t{}\t{}\t{}\t{}\t{}\t0\t\t{}\t{}\t\t\t{}\t{}\t{}\t{}",
+                        idx + 1,
+                        sanitize(stem),
+                        w,
+                        h,
+                        if has_jpg { 1 } else { 0 },
+                        if has_raw { 1 } else { 0 },
+                        sz,
+                        sanitize(cap),
+                        sanitize(tpath),
+                        tw,
+                        th,
+                        handle
+                    );
+                }
+            }
+        }
         UiCmd::Import {
             transport,
             format,
             latest,
+            only,
         } => {
+            let only_vec: Option<Vec<u32>> = only.map(|raw| {
+                raw.split(',')
+                    .filter_map(|s| s.trim().parse::<u32>().ok())
+                    .collect()
+            });
             let v = call_daemon_or_local(
                 cfg,
                 "import",
@@ -425,6 +511,7 @@ async fn handle_ui(action: UiCmd, cfg: &Config) -> Result<(), Box<dyn std::error
                     "transport": transport,
                     "format": format,
                     "latest": latest,
+                    "only": only_vec,
                 }),
             )
             .await?;

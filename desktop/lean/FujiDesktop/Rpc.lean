@@ -172,8 +172,53 @@ def fetchRecipes : IO (Except String (List RecipeGroup)) := do
       | _ => pure ()
     return .ok out.toList
 
-def fetchBrowse (transport : String := "auto") (latest : Nat := 36) : IO (Except String (String × List PhotoTile)) := do
-  match ← runCli #["ui", "browse", "--transport", transport, "--latest", toString latest] with
+structure CardPreviewsPayload where
+  previewRunning : Bool := false
+  busy : Bool := false
+  done : Nat := 0
+  total : Nat := 0
+  phase : String := "Idle"
+  tiles : List PhotoTile := []
+  deriving Repr, Inhabited
+
+def startBrowse (transport : String := "auto") (latest : Option Nat := none) : IO (Except String Unit) := do
+  let mut args := #["ui", "browse-start", "--transport", transport]
+  if let some n := latest then
+    if n > 0 then
+      args := args ++ #["--latest", toString n]
+  match ← runCli args with
+  | .error e => return .error e
+  | .ok _ => return .ok ()
+
+def fetchCardPreviews : IO (Except String CardPreviewsPayload) := do
+  match ← runCli #["ui", "card-previews"] with
+  | .error e => return .error e
+  | .ok raw =>
+    let mut previewRunning := false
+    let mut busy := false
+    let mut done := 0
+    let mut total := 0
+    let mut phase := "Idle"
+    let mut tiles : Array PhotoTile := #[]
+    for line in raw.splitOn "\n" do
+      let cols := line.splitOn "\t"
+      match cols with
+      | "META" :: "preview_running" :: v :: _ => previewRunning := v == "1"
+      | "META" :: "busy" :: v :: _ => busy := v == "1"
+      | "META" :: "done" :: v :: _ => done := v.toNat?.getD 0
+      | "META" :: "total" :: v :: _ => total := v.toNat?.getD 0
+      | "META" :: "phase" :: v :: _ => phase := v
+      | _ =>
+        if let some t := parseTileRow tiles.size cols then
+          tiles := tiles.push t
+    return .ok { previewRunning, busy, done, total, phase, tiles := tiles.toList }
+
+def fetchBrowse (transport : String := "auto") (latest : Option Nat := none) : IO (Except String (String × List PhotoTile)) := do
+  let mut args := #["ui", "browse", "--transport", transport]
+  if let some n := latest then
+    if n > 0 then
+      args := args ++ #["--latest", toString n]
+  match ← runCli args with
   | .error e => return .error e
   | .ok raw =>
     let mut summary := "Card scanned"
@@ -187,14 +232,19 @@ def fetchBrowse (transport : String := "auto") (latest : Nat := 36) : IO (Except
           tiles := tiles.push t
     return .ok (summary, tiles.toList)
 
-def triggerImport (transport : String := "auto") (format : ImportFormat := .jpgAndRaw) (latest : Option Nat := some 25) : IO (Except String String) := do
+def triggerImport (transport : String := "auto") (format : ImportFormat := .jpgAndRaw)
+    (latest : Option Nat := none) (onlyHandles : List Nat := []) : IO (Except String String) := do
   let fmtArg := match format with
     | .jpgOnly => "jpg"
     | .jpgAndRaw => "jpg-raw"
     | .rawOnly => "raw"
   let mut args := #["ui", "import", "--transport", transport, "--format", fmtArg]
   if let some n := latest then
-    args := args ++ #["--latest", toString n]
+    if n > 0 then
+      args := args ++ #["--latest", toString n]
+  if !onlyHandles.isEmpty then
+    let csv := String.intercalate "," (onlyHandles.map toString)
+    args := args ++ #["--only", csv]
   runCli args
 
 structure ViewerDetails where

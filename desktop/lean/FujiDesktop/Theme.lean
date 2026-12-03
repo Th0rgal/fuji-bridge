@@ -49,7 +49,7 @@ def palette : ThemeMode → Palette
       accent := 0x86AEE4FF
       amber := 0xD9B23AFF
       sidebarOpacityPct := 76
-      photoCornerPx := 4 }
+      photoCornerPx := 6 }
   | .light =>
     { bg := 0xFBFAF6FF
       bgSidebar := 0xF6F6F4B8
@@ -66,7 +66,7 @@ def palette : ThemeMode → Palette
       accent := 0x2D6FD1FF
       amber := 0xC98500FF
       sidebarOpacityPct := 72
-      photoCornerPx := 4 }
+      photoCornerPx := 6 }
 
 structure FontStack where
   uiSans : String := "IBM Plex Sans"

@@ -107,6 +107,9 @@ structure FujiState where
   cameraTiles : List PhotoTile := []
   importedTiles : List PhotoTile := []
   selectedIds : List Nat := []
+  lastSelectedId : Option Nat := none
+  modsHeld : UInt32 := 0
+  previewRunning : Bool := false
   likedStems : List String := []
   -- Live daemon & hardware telemetry
   daemonOnline : Bool := false
@@ -173,6 +176,8 @@ inductive UiEvent where
   | openPalette
   | setPaletteQuery (q : String)
   | toggleSelect (id : Nat)
+  | rangeSelect (targetId : Nat)
+  | selectAllActive
   | clearSelection
   | toggleLike (stem : String)
   | openViewer (id : Nat)
@@ -193,8 +198,27 @@ def reduce (s : FujiState) (ev : UiEvent) : FujiState :=
   | .toggleSidebar => { s with sidebarOpen := !s.sidebarOpen }
   | .openPalette => { s with paletteOpen := true, paletteQuery := "" }
   | .setPaletteQuery q => { s with paletteQuery := q }
-  | .toggleSelect id => { s with selectedIds := toggleId s.selectedIds id }
-  | .clearSelection => { s with selectedIds := [] }
+  | .toggleSelect id =>
+    { s with selectedIds := toggleId s.selectedIds id, lastSelectedId := some id }
+  | .rangeSelect targetId =>
+    let tiles := activeTiles s
+    let rec idxOfRange (xs : List PhotoTile) (i : Nat) (k : Nat) : Option Nat :=
+      match xs with
+      | [] => none
+      | x :: rest => if x.id == k then some i else idxOfRange rest (i + 1) k
+    match s.lastSelectedId.bind (idxOfRange tiles 0), idxOfRange tiles 0 targetId with
+    | some a, some b =>
+      let lo := min a b
+      let hi := max a b
+      let slice := (tiles.drop lo).take (hi - lo + 1)
+      let merged := slice.foldl (fun acc t => if acc.contains t.id then acc else t.id :: acc) s.selectedIds
+      { s with selectedIds := merged, lastSelectedId := some targetId }
+    | _, _ =>
+      { s with selectedIds := toggleId s.selectedIds targetId, lastSelectedId := some targetId }
+  | .selectAllActive =>
+    let ids := (activeTiles s).map (·.id)
+    { s with selectedIds := ids, lastSelectedId := ids.head? }
+  | .clearSelection => { s with selectedIds := [], lastSelectedId := none }
   | .toggleLike stem =>
     let key := stem.toUpper
     let nextStems := toggleStem s.likedStems key

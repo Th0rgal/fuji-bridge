@@ -60,7 +60,7 @@ def initialLiveState (mode : ThemeMode) : FujiState :=
 inductive BgCommand where
   | refreshAll
   | scanCamera (transport : String)
-  | importCamera (transport : String) (format : ImportFormat) (latest : Option Nat)
+  | importCamera (transport : String) (format : ImportFormat) (latest : Option Nat) (onlyHandles : List Nat := [])
   | inspectPhoto (tileId : Nat) (path : String)
   | runBackup
   | runArchiveB2 (dryRun : Bool)
@@ -77,6 +77,7 @@ inductive BgUpdate where
   | recipes (rs : List RecipeGroup)
   | backups (bs : List BackupEntry)
   | diagnostics (lines : List String)
+  | browseProgress (running : Bool) (done : Nat) (total : Nat) (phase : String) (tiles : List PhotoTile)
   | browseDone (summary : String) (tiles : List PhotoTile)
   | viewerLoaded (tileId : Nat) (details : ViewerDetails)
   | folioLikedStems (stems : List String)
@@ -128,7 +129,7 @@ private def spawnCommand (cmd : BgCommand) (qRef : IO.Ref (Array BgUpdate))
     | .refreshAll =>
       if let .ok st ← fetchStatus then
         pushUpdate qRef notify (.status st)
-      if let .ok lib ← fetchLibrary 72 then
+      if let .ok lib ← fetchLibrary 5000 then
         let tilesWithImg ← attachThumbsToTiles cacheRef lib.tiles
         pushUpdate qRef notify (.library { lib with tiles := tilesWithImg })
       if let .ok rs ← fetchRecipes then
@@ -142,23 +143,45 @@ private def spawnCommand (cmd : BgCommand) (qRef : IO.Ref (Array BgUpdate))
       if !favStems.isEmpty then
         pushUpdate qRef notify (.folioLikedStems favStems)
     | .scanCamera tr =>
-      pushUpdate qRef notify (.busyFlag true s!"Scanning camera ({tr})...")
-      match ← fetchBrowse tr 48 with
-      | .ok (summary, tiles) =>
-        let withImg ← attachThumbsToTiles cacheRef tiles
-        pushUpdate qRef notify (.browseDone summary withImg)
+      pushUpdate qRef notify (.browseProgress true 0 0 s!"Scanning camera ({tr})..." [])
+      match ← startBrowse tr none with
       | .error err =>
         pushUpdate qRef notify (.busyFlag false "Idle")
         pushUpdate qRef notify (.message s!"Scan error: {err}")
+      | .ok () =>
+        -- Stream live previews continuously so the user can select & preempt-import while scanning
+        let mut keepPolling := true
+        let mut idleTicks := 0
+        while keepPolling do
+          IO.sleep 350
+          match ← fetchCardPreviews with
+          | .ok snap =>
+            let withImg ← attachThumbsToTiles cacheRef snap.tiles
+            pushUpdate qRef notify (.browseProgress snap.previewRunning snap.done snap.total snap.phase withImg)
+            if !snap.previewRunning then
+              idleTicks := idleTicks + 1
+              if idleTicks >= 2 then
+                keepPolling := false
+                let summary := s!"Loaded {withImg.length} camera shots"
+                pushUpdate qRef notify (.browseDone summary withImg)
+            else
+              idleTicks := 0
+          | .error _ =>
+            idleTicks := idleTicks + 1
+            if idleTicks >= 4 then
+              keepPolling := false
       if let .ok st ← fetchStatus then
         pushUpdate qRef notify (.status st)
-    | .importCamera tr fmt latest =>
-      pushUpdate qRef notify (.busyFlag true s!"Importing ({tr})...")
-      match ← triggerImport tr fmt latest with
+    | .importCamera tr fmt latest onlyHandles =>
+      let label :=
+        if !onlyHandles.isEmpty then s!"Direct import ({onlyHandles.length} selected)..."
+        else s!"Importing ({tr})..."
+      pushUpdate qRef notify (.busyFlag true label)
+      match ← triggerImport tr fmt latest onlyHandles with
       | .ok msg =>
         pushUpdate qRef notify (.busyFlag false "Done")
         pushUpdate qRef notify (.message msg.trimAscii.toString)
-        if let .ok lib ← fetchLibrary 72 then
+        if let .ok lib ← fetchLibrary 5000 then
           let withImg ← attachThumbsToTiles cacheRef lib.tiles
           pushUpdate qRef notify (.library { lib with tiles := withImg })
         if let .ok rs ← fetchRecipes then
@@ -262,12 +285,28 @@ private def applyUpdate (cache : ImageCache) (st : FujiState) (u : BgUpdate) : F
   | .recipes rs => { st with recipes := rs }
   | .backups bs => { st with backups := bs }
   | .diagnostics lines => { st with diagLines := lines }
+  | .browseProgress running done total ph tiles =>
+    let tilesWithLikes := tiles.map fun t =>
+      { t with liked := t.liked || st.likedStems.contains t.stem.toUpper }
+    { st with
+      tab := .camera
+      page := .photos
+      previewRunning := running
+      cameraTiles := if tilesWithLikes.isEmpty && !st.cameraTiles.isEmpty then st.cameraTiles else tilesWithLikes
+      camera :=
+        { st.camera with
+          busy := running || st.camera.busy
+          phase := ph
+          doneCount := done
+          totalCount := total }
+      statusMessage := if running then s!"Streaming previews ({tilesWithLikes.length}) · click/Shift/Cmd to select" else st.statusMessage }
   | .browseDone summary tiles =>
     let tilesWithLikes := tiles.map fun t =>
       { t with liked := t.liked || st.likedStems.contains t.stem.toUpper }
     { st with
       tab := .camera
       page := .photos
+      previewRunning := false
       cameraTiles := tilesWithLikes
       camera := { st.camera with busy := false, phase := "Card ready", doneCount := tiles.length, totalCount := tiles.length }
       statusMessage := summary }
@@ -360,9 +399,20 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
     else if eid == Ui.idBtnBleWifi then
       withCmd { st with statusMessage := "Waking camera over BLE -> Wi-Fi..." } (.scanCamera "ble-wifi")
     else if eid == Ui.idBtnImport then
-      withCmd { st with statusMessage := "Starting import..." } (.importCamera "auto" st.format (some 25))
+      let selHandles : List Nat :=
+        if st.tab == .camera && !st.selectedIds.isEmpty then
+          (st.cameraTiles.filter (fun t => st.selectedIds.contains t.id && t.handle > 0)).map (·.handle)
+        else []
+      let msg :=
+        if !selHandles.isEmpty then s!"Direct import ({selHandles.length} selected)..."
+        else "Starting full import..."
+      withCmd { st with statusMessage := msg, previewRunning := false, selectedIds := [] }
+        (.importCamera "auto" st.format none selHandles)
     else if eid == Ui.idBtnStop then
-      withCmd st .stopTransfer
+      if st.tab == .camera && !st.selectedIds.isEmpty && !st.previewRunning then
+        onlyUi (reduce st .clearSelection)
+      else
+        withCmd { st with previewRunning := false } .stopTransfer
     else if eid == Ui.idBtnArchiveB2 then
       withCmd st (.runArchiveB2 true)
     else if eid == Ui.idBtnRefresh then
@@ -391,14 +441,21 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       | none => onlyUi s1
     else if eid >= Ui.idTileBase then
       let tileId := eid - Ui.idTileBase
-      openTile st tileId
+      let shiftHeld := (st.modsHeld &&& 0x01) != 0
+      let cmdOrCtrlHeld := (st.modsHeld &&& 0x0A) != 0
+      if shiftHeld then
+        onlyUi (reduce st (.rangeSelect tileId))
+      else if cmdOrCtrlHeld || st.tab == .camera then
+        onlyUi (reduce st (.toggleSelect tileId))
+      else
+        openTile st tileId
     else if eid >= Ui.idPaletteActionBase && eid < Ui.idPaletteActionBase + 20 then
       let idx := eid - Ui.idPaletteActionBase
       let st0 := { st with paletteOpen := false }
       match idx with
       | 0 => withCmd st0 (.scanCamera "usb")
-      | 1 => withCmd st0 (.importCamera "auto" st.format (some 25))
-      | 2 => withCmd st0 (.importCamera "auto" st.format none)
+      | 1 => withCmd st0 (.importCamera "auto" st.format none [])
+      | 2 => withCmd st0 (.importCamera "auto" st.format none [])
       | 3 => withCmd st0 (.scanCamera "ble-wifi")
       | 4 => onlyUi (reduce st0 (.switchTab .camera))
       | 5 => onlyUi (reduce st0 (.switchTab .imported))
@@ -423,9 +480,20 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
   | .scrollTo _ off =>
     onlyUi { st with scrollYSub := off }
   | .key sym mods .pressed =>
-    let hasSuperOrCtrl := (mods &&& 0x0A) != 0
-    if sym == 0xFF1B then -- Escape
+    let symBit : UInt32 :=
+      if sym == 0xFFE1 || sym == 0xFFE2 then 0x01
+      else if sym == 0xFFE3 || sym == 0xFFE4 then 0x02
+      else if sym == 0xFFEB || sym == 0xFFEC then 0x08
+      else 0
+    let nextMods := mods ||| symBit
+    let st := { st with modsHeld := nextMods }
+    let hasSuperOrCtrl := (nextMods &&& 0x0A) != 0
+    if symBit != 0 then
+      onlyUi st none
+    else if sym == 0xFF1B then -- Escape
       onlyUi (reduce st .escape)
+    else if hasSuperOrCtrl && (sym == 0x61 || sym == 0x41) && st.viewerTileId.isNone then -- Cmd/Ctrl+A
+      onlyUi (reduce st .selectAllActive)
     else if sym == 0xFF51 && st.viewerTileId.isSome then -- Left arrow
       let s1 := reduce st (.stepViewer (-1))
       match s1.viewerTileId with | some id => openTile s1 id | none => onlyUi s1
@@ -442,7 +510,12 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       onlyUi (reduce st .toggleTheme)
     else if sym == 0x69 || sym == 0x49 then -- I
       if st.viewerTileId.isSome then onlyUi (reduce st .toggleInspector)
-      else withCmd st (.importCamera "auto" st.format (some 25))
+      else
+        let selHandles :=
+          if st.tab == .camera && !st.selectedIds.isEmpty then
+            (st.cameraTiles.filter (fun t => st.selectedIds.contains t.id && t.handle > 0)).map (·.handle)
+          else []
+        withCmd { st with previewRunning := false, selectedIds := [] } (.importCamera "auto" st.format none selHandles)
     else if sym == 0x73 || sym == 0x53 then -- S
       withCmd st (.scanCamera "usb")
     else if sym == 0x31 then -- 1
@@ -456,7 +529,17 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
     else if sym == 0xFFC2 then -- F5
       withCmd st .refreshAll
     else
-      (m, none)
+      onlyUi st none
+  | .key sym mods .released =>
+    let symBit : UInt32 :=
+      if sym == 0xFFE1 || sym == 0xFFE2 then 0x01
+      else if sym == 0xFFE3 || sym == 0xFFE4 then 0x02
+      else if sym == 0xFFEB || sym == 0xFFEC then 0x08
+      else 0
+    let nextMods := (mods ||| st.modsHeld) &&& (~~~symBit)
+    onlyUi { st with modsHeld := nextMods } none
+  | .windowFocus false =>
+    onlyUi { st with modsHeld := 0 } none
   | .pointerMove _ _ | .pointerLeave =>
     (m, some vp)
   | .resize _ _ | .scale _ =>

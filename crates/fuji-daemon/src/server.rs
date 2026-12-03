@@ -12,7 +12,7 @@ use fuji_core::{
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 use crate::b2::{B2Archiver, PhotoIndex};
 use crate::ble_linux::{BleCameraInfo, LinuxBluezGatt, scan_ble_cameras};
@@ -53,18 +53,22 @@ pub struct StatusSnapshot {
 
 struct DaemonState {
     busy: bool,
+    preview_running: bool,
     phase: String,
     control: Option<Arc<RunControl>>,
     live_session: Option<LiveSession>,
     usb: Arc<LinuxUsbCamera>,
     last_progress: Option<LiveProgress>,
     last_card_photos: Vec<CardPhoto>,
+    live_card_thumbs: HashMap<u32, DecodedImage>,
     last_report_stamp: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct FujiDaemon {
     pub config: Config,
     state: Arc<Mutex<DaemonState>>,
+    idle_notify: Arc<Notify>,
 }
 
 impl FujiDaemon {
@@ -73,14 +77,17 @@ impl FujiDaemon {
             config,
             state: Arc::new(Mutex::new(DaemonState {
                 busy: false,
+                preview_running: false,
                 phase: "Idle".into(),
                 control: None,
                 live_session: None,
                 usb: Arc::new(LinuxUsbCamera::new()),
                 last_progress: None,
                 last_card_photos: Vec::new(),
+                live_card_thumbs: HashMap::new(),
                 last_report_stamp: None,
             })),
+            idle_notify: Arc::new(Notify::new()),
         }
     }
 
@@ -133,6 +140,8 @@ impl FujiDaemon {
             "library" => self.rpc_library(&req.params),
             "recipes" => self.rpc_recipes(),
             "browse" => self.rpc_transfer(req.params, true).await,
+            "browse_start" => self.rpc_browse_start(req.params).await,
+            "card_previews" => self.rpc_card_previews().await,
             "import" => self.rpc_transfer(req.params, false).await,
             "delete" => self.rpc_delete(req.params).await,
             "archive_b2" => self.rpc_archive_b2(req.params),
@@ -424,6 +433,47 @@ impl FujiDaemon {
         Ok(serde_json::json!({ "backups": items }))
     }
 
+    async fn rpc_browse_start(&self, params: serde_json::Value) -> Result<serde_json::Value, String> {
+        {
+            let st = self.state.lock().await;
+            if st.busy && st.preview_running {
+                return Ok(serde_json::json!({ "started": true, "already_running": true }));
+            }
+            if st.busy {
+                return Err("a camera import is already in progress".into());
+            }
+        }
+        let daemon = self.clone();
+        tokio::spawn(async move {
+            let _ = daemon.rpc_transfer(params, true).await;
+        });
+        Ok(serde_json::json!({ "started": true }))
+    }
+
+    async fn rpc_card_previews(&self) -> Result<serde_json::Value, String> {
+        let st = self.state.lock().await;
+        let pairs = group_card_photos(&st.last_card_photos);
+        let done = st
+            .last_progress
+            .as_ref()
+            .map(|p| p.index)
+            .unwrap_or(pairs.len());
+        let total = st
+            .last_progress
+            .as_ref()
+            .map(|p| p.count)
+            .unwrap_or(pairs.len());
+        Ok(serde_json::json!({
+            "busy": st.busy,
+            "preview_running": st.preview_running,
+            "phase": st.phase,
+            "done": done,
+            "total": total,
+            "pairs": pairs,
+            "thumbs": st.live_card_thumbs,
+        }))
+    }
+
     async fn rpc_transfer(
         &self,
         params: serde_json::Value,
@@ -457,6 +507,7 @@ impl FujiDaemon {
         let latest = params
             .get("latest")
             .and_then(|v| v.as_u64())
+            .filter(|&n| n > 0)
             .map(|n| n as usize);
         let format = match params.get("format").and_then(|v| v.as_str()) {
             Some("jpg_only") | Some("jpg") => ImportFormat::JpgOnly,
@@ -470,10 +521,48 @@ impl FujiDaemon {
                 }
             }
         };
-        let only: Option<HashSet<u32>> = params
+        let mut only: Option<HashSet<u32>> = params
             .get("only")
             .and_then(|v| v.as_array())
-            .map(|arr| arr.iter().filter_map(|v| v.as_u64().map(|n| n as u32)).collect());
+            .map(|arr| arr.iter().filter_map(|v| v.as_u64().map(|n| n as u32)).collect())
+            .filter(|s: &HashSet<u32>| !s.is_empty());
+
+        // If a direct import is requested while a background preview scan is still running,
+        // immediately preempt/cancel the preview scan and wait for the camera link to become idle.
+        if !preview_only {
+            let mut need_wait = false;
+            {
+                let mut st = self.state.lock().await;
+                if st.busy && st.preview_running {
+                    st.phase = "Switching to direct import...".into();
+                    if let Some(ref ctrl) = st.control {
+                        ctrl.abort();
+                    }
+                    need_wait = true;
+                }
+            }
+            if need_wait {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+                loop {
+                    let still_busy = {
+                        let st = self.state.lock().await;
+                        st.busy
+                    };
+                    if !still_busy {
+                        break;
+                    }
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let _ = tokio::time::timeout(
+                        remaining.min(Duration::from_millis(250)),
+                        self.idle_notify.notified(),
+                    )
+                    .await;
+                }
+            }
+        }
 
         let control = RunControl::new(false);
         let (usb, reuse) = {
@@ -481,11 +570,35 @@ impl FujiDaemon {
             if st.busy {
                 return Err("a camera operation is already in progress".into());
             }
+            // Expand selected `only` handles to include both JPG & RAW handles of each selected pair.
+            if let Some(ref mut set) = only {
+                let pairs = group_card_photos(&st.last_card_photos);
+                let mut expanded = set.clone();
+                for pair in pairs {
+                    let hit_j = pair.jpeg_handle.is_some_and(|h| set.contains(&h));
+                    let hit_r = pair.raw_handle.is_some_and(|h| set.contains(&h));
+                    if hit_j || hit_r {
+                        if let Some(jh) = pair.jpeg_handle {
+                            expanded.insert(jh);
+                        }
+                        if let Some(rh) = pair.raw_handle {
+                            expanded.insert(rh);
+                        }
+                    }
+                }
+                *set = expanded;
+            }
             st.busy = true;
+            st.preview_running = preview_only;
+            if preview_only {
+                st.last_card_photos.clear();
+                st.live_card_thumbs.clear();
+                st.last_progress = None;
+            }
             st.phase = if use_ble_wifi {
                 "Waking camera via BLE".into()
             } else if preview_only {
-                "Reading the card".into()
+                "Streaming previews".into()
             } else {
                 "Importing".into()
             };
@@ -531,8 +644,11 @@ impl FujiDaemon {
             if let Err(e) = ble_res {
                 let mut st = self.state.lock().await;
                 st.busy = false;
+                st.preview_running = false;
                 st.phase = "Idle".into();
                 st.control = None;
+                drop(st);
+                self.idle_notify.notify_waiters();
                 return Err(e);
             }
         }
@@ -568,8 +684,28 @@ impl FujiDaemon {
         let previews = Arc::new(std::sync::Mutex::new(Vec::<CardPhoto>::new()));
         let preview_cb = if preview_only {
             let p = previews.clone();
+            let state_live = self.state.clone();
+            let cache_dir = self.config.cache_dir.clone();
             Some(Arc::new(move |photo: CardPhoto| {
-                p.lock().unwrap().push(photo);
+                let decoded = if !photo.thumb.is_empty() {
+                    ThumbStore::new(&cache_dir)
+                        .decode_bytes_to_rgba(
+                            &format!("card_{}_{}", photo.handle, photo.name),
+                            &photo.thumb,
+                            photo.orientation,
+                            320,
+                        )
+                        .ok()
+                } else {
+                    None
+                };
+                p.lock().unwrap().push(photo.clone());
+                if let Ok(mut st) = state_live.try_lock() {
+                    if let Some(dec) = decoded {
+                        st.live_card_thumbs.insert(photo.handle, dec);
+                    }
+                    st.last_card_photos.push(photo);
+                }
             }) as fuji_core::session::PreviewCallback)
         } else {
             None
@@ -653,14 +789,19 @@ impl FujiDaemon {
         {
             let mut st = self.state.lock().await;
             st.busy = false;
+            st.preview_running = false;
             st.phase = if result.ok { "Done".into() } else { "Stopped".into() };
             st.control = None;
             st.live_session = live;
             st.last_report_stamp = Some(report.stamp.clone());
             if preview_only {
                 st.last_card_photos = collected;
+                for (h, dec) in &card_thumbs {
+                    st.live_card_thumbs.insert(*h, dec.clone());
+                }
             }
         }
+        self.idle_notify.notify_waiters();
 
         serde_json::to_value(serde_json::json!({
             "result": result,

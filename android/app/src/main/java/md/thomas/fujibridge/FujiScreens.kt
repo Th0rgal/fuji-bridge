@@ -47,6 +47,13 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
@@ -85,6 +92,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -166,14 +174,14 @@ data class FujiUiState(
     val speedMbps: Double = 0.0,
     val format: ImportFormatChoice = ImportFormatChoice.JPG_AND_RAW,
     val size: ImportSizeChoice = ImportSizeChoice.ORIGINAL,
-    val latestScope: Int? = 25,
+    val latestScope: Int? = null,
     val imported: List<ImportedItemUi> = emptyList(),
     val logs: List<String> = emptyList(),
     val backupSummary: String = "No camera backup yet",
 )
 
 private object ThumbCache {
-    private val cache = object : LruCache<String, ImageBitmap>(56) {}
+    private val cache = object : LruCache<String, ImageBitmap>(160) {}
 
     suspend fun load(path: String, maxDimPx: Int): ImageBitmap? {
         val key = "$path@$maxDimPx"
@@ -758,6 +766,8 @@ private fun ImportedPhotoGrid(
     onOpenIndex: (Int) -> Unit,
 ) {
     val pal = LocalFujiPalette.current
+    val haptics = LocalHapticFeedback.current
+    var gridColumns by remember { mutableIntStateOf(3) }
     if (items.isEmpty()) {
         Text(
             text = "No imported frames yet. Files are saved to Pictures/Fuji Bridge.\nFor USB-C: set camera USB Mode to USB Card Reader.",
@@ -766,18 +776,61 @@ private fun ImportedPhotoGrid(
         )
         return
     }
-    LazyVerticalGrid(
-        columns = GridCells.Fixed(2),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        contentPadding = PaddingValues(bottom = 12.dp),
+    val spacing = if (gridColumns >= 4) 3.dp else 4.dp
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    var accumZoom = 1f
+                    var pinching = false
+                    do {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        val pressedCount = event.changes.count { it.pressed }
+                        if (pressedCount >= 2) {
+                            pinching = true
+                            val z = event.calculateZoom()
+                            if (z.isFinite() && z > 0f) {
+                                accumZoom *= z
+                                if (accumZoom >= 1.24f) {
+                                    val next = (gridColumns - 1).coerceAtLeast(2)
+                                    if (next != gridColumns) {
+                                        gridColumns = next
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    }
+                                    accumZoom = 1f
+                                } else if (accumZoom <= 0.80f) {
+                                    val next = (gridColumns + 1).coerceAtMost(5)
+                                    if (next != gridColumns) {
+                                        gridColumns = next
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    }
+                                    accumZoom = 1f
+                                }
+                            }
+                            event.changes.forEach { it.consume() }
+                        } else if (pinching) {
+                            event.changes.forEach { it.consume() }
+                        }
+                    } while (event.changes.any { it.pressed })
+                }
+            },
     ) {
-        itemsIndexed(items, key = { _, it -> it.stem }) { index, item ->
-            PhotoGridTile(
-                item = item,
-                isLiked = likedStems.contains(item.stem.uppercase(Locale.US)),
-                onClick = { onOpenIndex(index) },
-            )
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(gridColumns),
+            verticalArrangement = Arrangement.spacedBy(spacing),
+            horizontalArrangement = Arrangement.spacedBy(spacing),
+            contentPadding = PaddingValues(bottom = 12.dp),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            itemsIndexed(items, key = { _, it -> it.stem }) { index, item ->
+                PhotoGridTile(
+                    item = item,
+                    isLiked = likedStems.contains(item.stem.uppercase(Locale.US)),
+                    onClick = { onOpenIndex(index) },
+                )
+            }
         }
     }
 }
