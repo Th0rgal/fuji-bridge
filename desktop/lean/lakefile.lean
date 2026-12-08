@@ -15,43 +15,26 @@ lean_lib «FujiDesktop» where
 lean_lib «FujiDesktopSpec» where
   roots := #[`FujiDesktop.Spec]
 
-target lean_ui_wayland_o pkg : FilePath := do
-  let oFile := pkg.buildDir / "c" / "lean_ui_wayland.o"
-  let srcJob ← inputTextFile <| pkg.dir / "c" / "lean_ui_wayland.c"
-  let leanIncludeDir ← getLeanIncludeDir
+-- C11 leaf shims in `c/` (`-std=gnu11 -O2 -Wall -Wextra -Werror`).
+-- Inlined inside `extern_lib` (no top-level `target` blocks) so `turbo-lean` untrusted
+-- static Lake config validation accepts it.
+extern_lib liblean_ui_c pkg := do
   let cDir := pkg.dir / "c"
-  buildO oFile srcJob #["-I", leanIncludeDir.toString, "-I", cDir.toString] #["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC"] ((← IO.getEnv "LEAN_CC").getD "cc")
-
-target lean_ui_text_o pkg : FilePath := do
-  let oFile := pkg.buildDir / "c" / "lean_ui_text.o"
-  let srcJob ← inputTextFile <| pkg.dir / "c" / "lean_ui_text.c"
   let leanIncludeDir ← getLeanIncludeDir
-  let cDir := pkg.dir / "c"
+  let cc := (← IO.getEnv "LEAN_CC").getD "cc"
+  let baseInc := #["-I", leanIncludeDir.toString, "-I", cDir.toString]
+  let cFlags := #["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC"]
+  let wlO ← buildO (pkg.buildDir / "c" / "lean_ui_wayland.o") (← inputTextFile <| cDir / "lean_ui_wayland.c") baseInc cFlags cc
+  -- FreeType and HarfBuzz keep their headers in a subdirectory; LEANUI_TEXT_CFLAGS overrides
+  -- the system locations (Nix store paths, a private sysroot).
   let textFlags : Array String :=
     match (← IO.getEnv "LEANUI_TEXT_CFLAGS") with
     | some f => ((f.splitOn " ").filter (· ≠ "")).toArray
     | none => #["-I/usr/include/freetype2", "-I/usr/include/harfbuzz"]
-  buildO oFile srcJob (#["-I", leanIncludeDir.toString, "-I", cDir.toString] ++ textFlags) #["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC"] ((← IO.getEnv "LEAN_CC").getD "cc")
-
-target lean_ui_vulkan_o pkg : FilePath := do
-  let oFile := pkg.buildDir / "c" / "lean_ui_vulkan.o"
-  let srcJob ← inputTextFile <| pkg.dir / "c" / "lean_ui_vulkan.c"
-  let leanIncludeDir ← getLeanIncludeDir
-  let cDir := pkg.dir / "c"
-  buildO oFile srcJob #["-I", leanIncludeDir.toString, "-I", cDir.toString] #["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-ffp-contract=off", "-fPIC"] ((← IO.getEnv "LEAN_CC").getD "cc")
-
-target lean_ui_vk_bridge_o pkg : FilePath := do
-  let oFile := pkg.buildDir / "c" / "lean_ui_vk_bridge.o"
-  let srcJob ← inputTextFile <| pkg.dir / "c" / "lean_ui_vk_bridge.c"
-  let leanIncludeDir ← getLeanIncludeDir
-  let cDir := pkg.dir / "c"
-  buildO oFile srcJob #["-I", leanIncludeDir.toString, "-I", cDir.toString] #["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC"] ((← IO.getEnv "LEAN_CC").getD "cc")
-
-extern_lib liblean_ui_c pkg := do
-  let wlO ← lean_ui_wayland_o.fetch
-  let txO ← lean_ui_text_o.fetch
-  let vkO ← lean_ui_vulkan_o.fetch
-  let vkBridgeO ← lean_ui_vk_bridge_o.fetch
+  let txO ← buildO (pkg.buildDir / "c" / "lean_ui_text.o") (← inputTextFile <| cDir / "lean_ui_text.c") (baseInc ++ textFlags) cFlags cc
+  -- The CPU rasterizer helpers must round exactly like the shader: no fused multiply-add.
+  let vkO ← buildO (pkg.buildDir / "c" / "lean_ui_vulkan.o") (← inputTextFile <| cDir / "lean_ui_vulkan.c") baseInc #["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-ffp-contract=off", "-fPIC"] cc
+  let vkBridgeO ← buildO (pkg.buildDir / "c" / "lean_ui_vk_bridge.o") (← inputTextFile <| cDir / "lean_ui_vk_bridge.c") baseInc cFlags cc
   buildStaticLib (pkg.staticLibDir / nameToStaticLib "lean_ui_c") #[wlO, txO, vkO, vkBridgeO]
 
 @[default_target]
