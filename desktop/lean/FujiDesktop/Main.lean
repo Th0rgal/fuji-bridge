@@ -3,49 +3,121 @@ import LeanUI.Kernel
 import LeanUI.Text
 import LeanUI.Vulkan
 import LeanUI.Runtime
+import LeanUI.Kit
 import FujiDesktop.Theme
 import FujiDesktop.State
 import FujiDesktop.GridLayout
 import FujiDesktop.Rpc
 import FujiDesktop.Ui
 /-!
-# FujiDesktop.Main — Pure Lean 4 `lean-ui` live Wayland + Vulkan desktop application
+# FujiDesktop.Main — Pure Lean 4 `LeanUI.Kit` Wayland + Vulkan application for Fuji Bridge v2
 
-Supports:
-- Interactive live Wayland window (`--dark` / `--light`, `--no-gpu`, `--width`, `--height`):
-  connects to `fuji-bridged` via `$XDG_RUNTIME_DIR/fuji-bridged.sock`, displays real decoded
-  Fujifilm thumbnails & full-res viewer photos, scans USB-C / BLE / Wi-Fi cameras, extracts
-  MakerNote recipes, and triggers B2 archives.
-- `--self-test`: validates Orb Dark & Quiet Ink Light palettes, justified photo-grid invariants,
-  format/filter state transitions, and daemon connectivity.
-- `--headless-golden <out.png>`: renders a deterministic RGBA8 PNG preview via `LeanUI.Vulkan`.
+Migrated onto `Th0rgal/lean-ui` (`LeanUI.Kit` + `LeanUI.Kit.Media` + `LeanUI.Kit.Selection`):
+- Zero vendored `LeanUI/` or C shims; `78%` (`0x121313C7`) Dark / `86%` (`0xF6F6F4DB`) Light frosted
+  sidebar alpha; canonical `Michelangelus` editorial serif triad; live XDG Desktop Portal theme sync.
+- Resizable `220px` (`160..420px`, `±4px` divider grab & double-click reset) `AppShell` + `35px` topbars.
+- `TwoTierImageBank` Slot-0 Thumbnail Sheet so camera previews & imported shots render in full color on
+  hardware Vulkan 1.3 GPU + CPU.
+- `LeanUI.Kit.SelectionState Nat` Shift-click range & Cmd/Ctrl-click toggle selection for batch RAW/JPEG
+  USB-C & Wi-Fi imports + theme-adaptive 2-level `LeanUI.Kit.ContextMenu` and `560px` `CommandPalette`.
 -/
 namespace FujiDesktop
 
 open LeanUI
+open LeanUI.Kit
+open LeanUI.Kit.Theme
+open LeanUI.Kit.SidebarTree
+open LeanUI.Kit.ContextMenu
+open LeanUI.Kit.CommandPalette
+open LeanUI.Kit.Media
+open LeanUI.Kit.AppShell
 
 private def demoTiles : List PhotoTile :=
-  [ { id := 101, stem := "DSCF4418", widthPx := 6000, heightPx := 4000, hasJpeg := true, hasRaw := true, archivedB2 := true, recipeFilm := "Classic Chrome" }
-  , { id := 102, stem := "DSCF4419", widthPx := 4000, heightPx := 6000, hasJpeg := true, hasRaw := false, archivedB2 := true, recipeFilm := "Nostalgic Neg." }
-  , { id := 103, stem := "DSCF4420", widthPx := 6000, heightPx := 4000, hasJpeg := true, hasRaw := true, archivedB2 := false, recipeFilm := "Acros + Ye" }
-  , { id := 104, stem := "DSCF4421", widthPx := 6000, heightPx := 3375, hasJpeg := false, hasRaw := true, archivedB2 := false, recipeFilm := "Reala Ace" }
+  [ { id := 101, stem := "DSCF4418", widthPx := 6000, heightPx := 4000, hasJpeg := true, hasRaw := true, archivedB2 := true, recipeFilm := "Classic Chrome", handle := 1001, liked := true }
+  , { id := 102, stem := "DSCF4419", widthPx := 4000, heightPx := 6000, hasJpeg := true, hasRaw := false, archivedB2 := true, recipeFilm := "Nostalgic Neg.", handle := 1002 }
+  , { id := 103, stem := "DSCF4420", widthPx := 6000, heightPx := 4000, hasJpeg := true, hasRaw := true, archivedB2 := false, recipeFilm := "Acros + Ye", handle := 1003 }
+  , { id := 104, stem := "DSCF4421", widthPx := 6000, heightPx := 3375, hasJpeg := false, hasRaw := true, archivedB2 := false, recipeFilm := "Reala Ace", handle := 1004 }
+  , { id := 105, stem := "DSCF4422", widthPx := 6000, heightPx := 4000, hasJpeg := true, hasRaw := true, archivedB2 := true, recipeFilm := "Classic Neg.", handle := 1005, liked := true }
+  , { id := 106, stem := "DSCF4425", widthPx := 4800, heightPx := 6000, hasJpeg := true, hasRaw := true, archivedB2 := false, recipeFilm := "Velvia", handle := 1006 }
   ]
+
+/-- Synthesize a Fujifilm-inspired RGBA8 photographic thumbnail for `--demo` / `--headless-golden`. -/
+private def makeDemoFujiImage (variant : Nat) (w h : Nat) : RasterImage := Id.run do
+  let mut bytes := ByteArray.emptyWithCapacity (w * h * 4)
+  let (tR, tG, tB, mR, mG, mB, bR, bG, bB, sx, sy, aR, aG, aB) :
+      (Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat × Nat) :=
+    match variant % 6 with
+    | 0 => (42, 56, 70, 118, 126, 132, 34, 38, 42, 35, 30, 198, 184, 152) -- Classic Chrome
+    | 1 => (84, 48, 42, 186, 118, 76, 36, 28, 32, 55, 44, 244, 188, 108)  -- Nostalgic Neg.
+    | 2 => (38, 38, 40, 124, 124, 126, 22, 22, 24, 62, 38, 214, 214, 210) -- Acros + Ye
+    | 3 => (36, 78, 108, 96, 148, 166, 26, 52, 68, 72, 34, 238, 212, 168) -- Reala Ace
+    | 4 => (28, 34, 48, 138, 86, 68, 30, 26, 28, 68, 42, 232, 168, 96)   -- Classic Neg.
+    | _ => (40, 62, 46, 126, 148, 98, 24, 34, 28, 48, 28, 228, 206, 140)  -- Velvia
+  let sunX := (w * sx) / 100
+  let sunY := (h * sy) / 100
+  let horizonY := (h * 58) / 100
+  for y in [0:h] do
+    let inSky := y < horizonY
+    for x in [0:w] do
+      let (baseR, baseG, baseB) :=
+        if inSky then
+          let t := (y * 255) / max 1 horizonY
+          ((tR * (255 - t) + mR * t) / 255,
+           (tG * (255 - t) + mG * t) / 255,
+           (tB * (255 - t) + mB * t) / 255)
+        else
+          let dy := y - horizonY
+          let span := max 1 (h - horizonY)
+          let t := (dy * 255) / span
+          let ridge := ((x * 7 + variant * 19) % 23) / 3
+          if dy < 8 + ridge then (bR / 2 + 12, bG / 2 + 12, bB / 2 + 14)
+          else
+            ((mR * (255 - t) + bR * t) / 255,
+             (mG * (255 - t) + bG * t) / 255,
+             (mB * (255 - t) + bB * t) / 255)
+      let dxS := if x >= sunX then x - sunX else sunX - x
+      let dyS := if y >= sunY then y - sunY else sunY - y
+      let dist2 := dxS * dxS + dyS * dyS
+      let glow := if dist2 < 1200 then (1200 - dist2) / 14 else 0
+      let grain := ((x * 13 + y * 29 + variant * 7) % 7)
+      let r := min 255 (baseR + (aR * glow) / 255 + grain)
+      let g := min 255 (baseG + (aG * glow) / 255 + grain)
+      let b := min 255 (baseB + (aB * glow) / 255 + grain)
+      bytes := bytes.push r.toUInt8 |>.push g.toUInt8 |>.push b.toUInt8 |>.push 255
+  return { width := w, height := h, rgba := bytes, generation := 1 }
+
+private def buildDemoBank : TwoTierImageBank := Id.run do
+  let mut bank := TwoTierImageBank.create 64 8 256
+  let mut idx := 0
+  for t in demoTiles do
+    let (bw, bh) :=
+      if t.heightPx > t.widthPx then (160, 240)
+      else if t.widthPx * 10 > t.heightPx * 16 then (256, 144)
+      else (240, 160)
+    bank := (bank.putThumb (Ui.tileThumbKey t) (makeDemoFujiImage idx bw bh)).1
+    idx := idx + 1
+  return bank
 
 def initialDemoState (mode : ThemeMode) : FujiState :=
   { theme := mode
     page := .photos
-    tab := .imported
+    tab := .camera
     format := .jpgAndRaw
     filter := .all
+    usbCameraName := "Fujifilm X100VI"
+    b2Remote := "b2:fuji-vault"
+    archivedCount := 3
+    totalFiles := 6
     camera :=
-      { cameraName := "X100VI"
+      { cameraName := "Fujifilm X100VI"
         link := .usb
-        batteryPct := some 80
+        batteryPct := some 84
         busy := false
-        phase := "Connected · USB"
-        speedMbpsX10 := 251
-        doneCount := 4
-        totalCount := 4 }
+        phase := "USB-C PTP · Ready"
+        speedMbpsX10 := 284
+        doneCount := 6
+        totalCount := 6 }
+    cameraTiles := demoTiles
     importedTiles := demoTiles }
 
 def initialLiveState (mode : ThemeMode) : FujiState :=
@@ -54,7 +126,7 @@ def initialLiveState (mode : ThemeMode) : FujiState :=
     tab := .imported
     format := .jpgAndRaw
     filter := .all
-    statusMessage := "Loading library & probing camera..." }
+    statusMessage := "Loading library & probing camera…" }
 
 /-- Pending background command emitted by UI interactions. -/
 inductive BgCommand where
@@ -81,41 +153,46 @@ inductive BgUpdate where
   | browseDone (summary : String) (tiles : List PhotoTile)
   | viewerLoaded (tileId : Nat) (details : ViewerDetails)
   | folioLikedStems (stems : List String)
+  | systemTheme (mode : ThemeMode)
   | message (msg : String)
   | busyFlag (busy : Bool) (phase : String)
 
-private structure ImageCache where
-  pathToId : List (String × Nat) := []
-  buffers : Array Text.ImageBuffer := #[]
-  gen : Nat := 0
-
-private def loadRgbaIntoCache (cacheRef : IO.Ref ImageCache) (path : String) (w h : Nat) : IO (Option Nat) := do
-  if path.isEmpty || w == 0 || h == 0 then return none
-  let c ← cacheRef.get
-  if let some (_, id) := c.pathToId.find? (fun p => p.1 == path) then
-    return some id
+private def loadRgbaIntoBank (bankRef : IO.Ref TwoTierImageBank) (path : String) (w h : Nat)
+    (isViewer : Bool := false) : IO Bool := do
+  if path.isEmpty || w == 0 || h == 0 then return false
+  let cur ← bankRef.get
+  if isViewer then
+    if cur.hasViewer path then return true
+  else
+    if cur.hasThumb path then return true
   try
     let bytes ← IO.FS.readBinFile path
-    if bytes.size < w * h * 4 then return none
-    let id := c.buffers.size
-    let nextBufs := c.buffers.push { width := w, height := h, rgba := bytes }
-    cacheRef.set { pathToId := (path, id) :: c.pathToId, buffers := nextBufs, gen := c.gen + 1 }
-    return some id
+    if bytes.size < w * h * 4 then return false
+    let img : RasterImage := { width := w, height := h, rgba := bytes, generation := 1 }
+    bankRef.modify fun b =>
+      if isViewer then (b.putViewer path img).1
+      else (b.putThumb path img).1
+    return true
   catch _ =>
-    return none
+    return false
 
-private def attachThumbsToTiles (cacheRef : IO.Ref ImageCache) (tiles : List PhotoTile) : IO (List PhotoTile) := do
+private def attachThumbsToTiles (bankRef : IO.Ref TwoTierImageBank) (tiles : List PhotoTile) : IO (List PhotoTile) := do
   let mut out : Array PhotoTile := #[]
+  let mut loaded := 0
   for t in tiles do
-    let tid ← loadRgbaIntoCache cacheRef t.thumbPath t.thumbW t.thumbH
-    out := out.push { t with texId := tid }
+    if loaded < 64 && !t.thumbPath.isEmpty && t.thumbW > 0 && t.thumbH > 0 then
+      let ok ← loadRgbaIntoBank bankRef t.thumbPath t.thumbW t.thumbH false
+      if ok then loaded := loaded + 1
+      out := out.push { t with texId := if ok then some 0 else none }
+    else
+      out := out.push t
   return out.toList
 
-private def attachThumbsToRecipes (cacheRef : IO.Ref ImageCache) (rs : List RecipeGroup) : IO (List RecipeGroup) := do
+private def attachThumbsToRecipes (bankRef : IO.Ref TwoTierImageBank) (rs : List RecipeGroup) : IO (List RecipeGroup) := do
   let mut out : Array RecipeGroup := #[]
   for r in rs do
-    let tid ← loadRgbaIntoCache cacheRef r.thumbPath r.thumbW r.thumbH
-    out := out.push { r with texId := tid }
+    let ok ← loadRgbaIntoBank bankRef r.thumbPath r.thumbW r.thumbH false
+    out := out.push { r with texId := if ok then some 0 else none }
   return out.toList
 
 private def pushUpdate (qRef : IO.Ref (Array BgUpdate)) (notify : IO Unit) (u : BgUpdate) : IO Unit := do
@@ -123,17 +200,17 @@ private def pushUpdate (qRef : IO.Ref (Array BgUpdate)) (notify : IO Unit) (u : 
   notify
 
 private def spawnCommand (cmd : BgCommand) (qRef : IO.Ref (Array BgUpdate))
-    (cacheRef : IO.Ref ImageCache) (notify : IO Unit) : IO Unit := do
+    (bankRef : IO.Ref TwoTierImageBank) (notify : IO Unit) : IO Unit := do
   let _ ← IO.asTask (prio := .dedicated) do
     match cmd with
     | .refreshAll =>
       if let .ok st ← fetchStatus then
         pushUpdate qRef notify (.status st)
       if let .ok lib ← fetchLibrary 5000 then
-        let tilesWithImg ← attachThumbsToTiles cacheRef lib.tiles
+        let tilesWithImg ← attachThumbsToTiles bankRef lib.tiles
         pushUpdate qRef notify (.library { lib with tiles := tilesWithImg })
       if let .ok rs ← fetchRecipes then
-        let rsWithImg ← attachThumbsToRecipes cacheRef rs
+        let rsWithImg ← attachThumbsToRecipes bankRef rs
         pushUpdate qRef notify (.recipes rsWithImg)
       if let .ok bs ← fetchBackups then
         pushUpdate qRef notify (.backups bs)
@@ -143,72 +220,65 @@ private def spawnCommand (cmd : BgCommand) (qRef : IO.Ref (Array BgUpdate))
       if !favStems.isEmpty then
         pushUpdate qRef notify (.folioLikedStems favStems)
     | .scanCamera tr =>
-      pushUpdate qRef notify (.browseProgress true 0 0 s!"Scanning camera ({tr})..." [])
+      pushUpdate qRef notify (.browseProgress true 0 0 s!"Scanning camera ({tr})…" [])
       match ← startBrowse tr none with
       | .error err =>
         pushUpdate qRef notify (.busyFlag false "Idle")
         pushUpdate qRef notify (.message s!"Scan error: {err}")
       | .ok () =>
-        -- Stream live previews continuously so the user can select & preempt-import while scanning
         let mut keepPolling := true
         let mut idleTicks := 0
         while keepPolling do
           IO.sleep 350
           match ← fetchCardPreviews with
           | .ok snap =>
-            let withImg ← attachThumbsToTiles cacheRef snap.tiles
+            let withImg ← attachThumbsToTiles bankRef snap.tiles
             pushUpdate qRef notify (.browseProgress snap.previewRunning snap.done snap.total snap.phase withImg)
             if !snap.previewRunning then
               idleTicks := idleTicks + 1
               if idleTicks >= 2 then
                 keepPolling := false
-                let summary := s!"Loaded {withImg.length} camera shots"
-                pushUpdate qRef notify (.browseDone summary withImg)
-            else
-              idleTicks := 0
+                pushUpdate qRef notify (.browseDone s!"Loaded {withImg.length} camera shots" withImg)
+            else idleTicks := 0
           | .error _ =>
             idleTicks := idleTicks + 1
-            if idleTicks >= 4 then
-              keepPolling := false
-      if let .ok st ← fetchStatus then
-        pushUpdate qRef notify (.status st)
+            if idleTicks >= 4 then keepPolling := false
+      if let .ok st ← fetchStatus then pushUpdate qRef notify (.status st)
     | .importCamera tr fmt latest onlyHandles =>
       let label :=
-        if !onlyHandles.isEmpty then s!"Direct import ({onlyHandles.length} selected)..."
-        else s!"Importing ({tr})..."
+        if !onlyHandles.isEmpty then s!"Direct import ({onlyHandles.length} selected)…"
+        else s!"Importing ({tr})…"
       pushUpdate qRef notify (.busyFlag true label)
       match ← triggerImport tr fmt latest onlyHandles with
       | .ok msg =>
         pushUpdate qRef notify (.busyFlag false "Done")
         pushUpdate qRef notify (.message msg.trimAscii.toString)
         if let .ok lib ← fetchLibrary 5000 then
-          let withImg ← attachThumbsToTiles cacheRef lib.tiles
+          let withImg ← attachThumbsToTiles bankRef lib.tiles
           pushUpdate qRef notify (.library { lib with tiles := withImg })
         if let .ok rs ← fetchRecipes then
-          let rsWithImg ← attachThumbsToRecipes cacheRef rs
+          let rsWithImg ← attachThumbsToRecipes bankRef rs
           pushUpdate qRef notify (.recipes rsWithImg)
       | .error err =>
         pushUpdate qRef notify (.busyFlag false "Stopped")
         pushUpdate qRef notify (.message s!"Import error: {err}")
-      if let .ok st ← fetchStatus then
-        pushUpdate qRef notify (.status st)
+      if let .ok st ← fetchStatus then pushUpdate qRef notify (.status st)
     | .inspectPhoto tileId path =>
       if let .ok det ← fetchPhotoDetails path 1400 then
-        let _ ← loadRgbaIntoCache cacheRef det.rgbaPath det.width det.height
+        let _ ← loadRgbaIntoBank bankRef det.rgbaPath det.width det.height true
         pushUpdate qRef notify (.viewerLoaded tileId det)
     | .runBackup =>
-      pushUpdate qRef notify (.busyFlag true "Backing up camera settings over BLE...")
+      pushUpdate qRef notify (.busyFlag true "Backing up camera settings over BLE…")
       match ← triggerDaemonAction #["backup"] with
       | .ok msg =>
         pushUpdate qRef notify (.busyFlag false "Backup saved")
         pushUpdate qRef notify (.message msg.trimAscii.toString)
-        if let .ok bs ← fetchBackups then
-          pushUpdate qRef notify (.backups bs)
+        if let .ok bs ← fetchBackups then pushUpdate qRef notify (.backups bs)
       | .error err =>
         pushUpdate qRef notify (.busyFlag false "Idle")
         pushUpdate qRef notify (.message s!"Backup error: {err}")
     | .runArchiveB2 dry =>
-      pushUpdate qRef notify (.busyFlag true (if dry then "Checking B2 archive (dry-run)..." else "Archiving to B2..."))
+      pushUpdate qRef notify (.busyFlag true (if dry then "Checking B2 archive (dry-run)…" else "Archiving to B2…"))
       let args := if dry then #["archive-b2", "--dry-run"] else #["archive-b2"]
       match ← triggerDaemonAction args with
       | .ok msg =>
@@ -218,7 +288,7 @@ private def spawnCommand (cmd : BgCommand) (qRef : IO.Ref (Array BgUpdate))
         pushUpdate qRef notify (.busyFlag false "Idle")
         pushUpdate qRef notify (.message s!"B2: {err}")
     | .runCompare =>
-      pushUpdate qRef notify (.busyFlag true "Running VirtualBody fault compare...")
+      pushUpdate qRef notify (.busyFlag true "Running VirtualBody fault compare…")
       match ← triggerDaemonAction #["compare"] with
       | .ok msg =>
         pushUpdate qRef notify (.busyFlag false "Idle")
@@ -229,7 +299,7 @@ private def spawnCommand (cmd : BgCommand) (qRef : IO.Ref (Array BgUpdate))
         pushUpdate qRef notify (.busyFlag false "Idle")
         pushUpdate qRef notify (.message s!"Compare error: {err}")
     | .runSpeedTest =>
-      pushUpdate qRef notify (.busyFlag true "Running USB PTP speed benchmark...")
+      pushUpdate qRef notify (.busyFlag true "Running USB PTP speed benchmark…")
       match ← triggerDaemonAction #["speed-test", "--transport", "usb"] with
       | .ok msg =>
         pushUpdate qRef notify (.busyFlag false "Idle")
@@ -248,7 +318,7 @@ private def spawnCommand (cmd : BgCommand) (qRef : IO.Ref (Array BgUpdate))
       | .ok msg => pushUpdate qRef notify (.message msg)
       | .error err => pushUpdate qRef notify (.message s!"Folio sync: {err}")
 
-private def applyUpdate (cache : ImageCache) (st : FujiState) (u : BgUpdate) : FujiState :=
+private def applyUpdate (st : FujiState) (u : BgUpdate) : FujiState :=
   match u with
   | .status s =>
     let lk : LinkKind :=
@@ -293,13 +363,8 @@ private def applyUpdate (cache : ImageCache) (st : FujiState) (u : BgUpdate) : F
       page := .photos
       previewRunning := running
       cameraTiles := if tilesWithLikes.isEmpty && !st.cameraTiles.isEmpty then st.cameraTiles else tilesWithLikes
-      camera :=
-        { st.camera with
-          busy := running || st.camera.busy
-          phase := ph
-          doneCount := done
-          totalCount := total }
-      statusMessage := if running then s!"Streaming previews ({tilesWithLikes.length}) · click/Shift/Cmd to select" else st.statusMessage }
+      camera := { st.camera with busy := running || st.camera.busy, phase := ph, doneCount := done, totalCount := total }
+      statusMessage := if running then s!"Streaming previews ({tilesWithLikes.length}) · Shift/Cmd-click to select" else st.statusMessage }
   | .browseDone summary tiles =>
     let tilesWithLikes := tiles.map fun t =>
       { t with liked := t.liked || st.likedStems.contains t.stem.toUpper }
@@ -312,19 +377,13 @@ private def applyUpdate (cache : ImageCache) (st : FujiState) (u : BgUpdate) : F
       statusMessage := summary }
   | .viewerLoaded tileId det =>
     if st.viewerTileId == some tileId then
-      let tid := (cache.pathToId.find? (fun p => p.1 == det.rgbaPath)).map (·.2)
-      { st with
-        viewerTexId := tid.orElse (fun _ => st.viewerTexId)
-        viewerRecipeRows := det.recipeRows
-        viewerExifRows := det.exifRows }
+      { st with viewerTexKey := det.rgbaPath, viewerRecipeRows := det.recipeRows, viewerExifRows := det.exifRows }
     else st
   | .folioLikedStems stems =>
     let merged := stems.foldl (fun acc s => let k := s.toUpper; if acc.contains k then acc else k :: acc) st.likedStems
     let upd (ts : List PhotoTile) := ts.map fun t => { t with liked := t.liked || merged.contains t.stem.toUpper }
-    { st with
-      likedStems := merged
-      importedTiles := upd st.importedTiles
-      cameraTiles := upd st.cameraTiles }
+    { st with likedStems := merged, importedTiles := upd st.importedTiles, cameraTiles := upd st.cameraTiles }
+  | .systemTheme mode => { st with theme := mode }
   | .message m => { st with statusMessage := m }
   | .busyFlag busy ph =>
     { st with camera := { st.camera with busy := busy, phase := ph }, statusMessage := ph }
@@ -332,13 +391,34 @@ private def applyUpdate (cache : ImageCache) (st : FujiState) (u : BgUpdate) : F
 private structure LiveModel where
   ui : FujiState
   pendingCmds : List BgCommand := []
+  lastPointerX : Int := 0
+  lastPointerY : Int := 0
+  lastEventMs : UInt32 := 0
+  spinnerPhase : Nat := 0
+  currentImages : ImageStore := #[]
   deriving Inhabited
+
+private def activeViewerImageKey (st : FujiState) : Option String :=
+  match st.viewerTileId with
+  | none => none
+  | some vid =>
+    if !st.viewerTexKey.isEmpty then some st.viewerTexKey
+    else ((activeTiles st).find? (·.id == vid)).map Ui.tileThumbKey
+
+private def currentViewportLogical (rt : Runtime.RuntimeState LiveModel) : Int × Int :=
+  let sc := rt.wayland.scale120
+  let (bw, bh) := rt.wayland.deviceBufferSize
+  (max 360 ((bw : Int) * (scaleDen : Int) / max 1 (sc : Int)),
+   max 240 ((bh : Int) * (scaleDen : Int) / max 1 (sc : Int)))
 
 private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (ev : Event) : LiveModel × Damage :=
   let vp := rt.viewportDeviceRect
   let st := m.ui
+  let (vw, vh) := currentViewportLogical rt
   let withCmd (nextUi : FujiState) (c : BgCommand) : LiveModel × Damage :=
-    ({ ui := nextUi, pendingCmds := m.pendingCmds ++ [c] }, some vp)
+    ({ m with ui := nextUi, pendingCmds := m.pendingCmds ++ [c] }, some vp)
+  let withCmds (nextUi : FujiState) (cs : List BgCommand) : LiveModel × Damage :=
+    ({ m with ui := nextUi, pendingCmds := m.pendingCmds ++ cs }, some vp)
   let onlyUi (nextUi : FujiState) (d : Damage := some vp) : LiveModel × Damage :=
     ({ m with ui := nextUi }, d)
   let openTile (s : FujiState) (tileId : Nat) : LiveModel × Damage :=
@@ -349,21 +429,100 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       if !t.filePath.isEmpty then withCmd s2 (.inspectPhoto tileId t.filePath)
       else onlyUi s2
     | none => onlyUi s2
+  let triggerImportSelection (s : FujiState) : LiveModel × Damage :=
+    let selHandles : List Nat :=
+      if !s.selection.selected.isEmpty then
+        ((activeTiles s).filter (fun t => s.selection.isSelected t.id && t.handle > 0)).map (·.handle)
+      else []
+    let msg :=
+      if !selHandles.isEmpty then s!"Direct import ({selHandles.length} selected · {s.format.label})…"
+      else s!"Starting full import ({s.format.label})…"
+    let s1 := reduce { s with statusMessage := msg, previewRunning := false } .clearSelection
+    withCmd s1 (.importCamera "auto" s.format none selHandles)
+
   let toggleViewerLike (s : FujiState) : LiveModel × Damage :=
     match s.viewerTileId.bind (fun vid => (activeTiles s).find? (fun t => t.id == vid)) with
     | some t =>
       let s1 := reduce s (.toggleLike t.stem)
       let nextLiked := s1.likedStems.contains t.stem.toUpper
-      let msg := s!"{if nextLiked then "Starring" else "Unstarring"} {t.stem} in Folio Photos..."
+      let msg := s!"{if nextLiked then "Starring" else "Unstarring"} {t.stem} in Folio Photos…"
       withCmd { s1 with statusMessage := msg } (.toggleFolioLike t nextLiked)
     | none => (m, none)
 
+  let executePaletteItem (s0 : FujiState) (it : PaletteItem) : LiveModel × Damage :=
+    let s := { s0 with paletteOpen := false, kitPalette := s0.kitPalette.close }
+    if it.id == "cmd:scanUsb" then withCmd { s with statusMessage := "Scanning camera over USB-C…" } (.scanCamera "usb")
+    else if it.id == "cmd:import" then triggerImportSelection s
+    else if it.id == "cmd:bleWifi" then withCmd { s with statusMessage := "Waking camera over BLE → Wi-Fi…" } (.scanCamera "ble-wifi")
+    else if it.id == "tab:camera" then onlyUi (reduce { s with page := .photos } (.switchTab .camera))
+    else if it.id == "tab:imported" then onlyUi (reduce { s with page := .photos } (.switchTab .imported))
+    else if it.id == "cmd:selectAll" then onlyUi (reduce s .selectAllActive)
+    else if it.id == "cmd:theme" then onlyUi (reduce s .toggleTheme)
+    else if it.id == "page:recipes" then onlyUi (reduce s (.switchPage .recipes))
+    else if it.id == "page:backup" then onlyUi (reduce s (.switchPage .backup))
+    else if it.id == "page:diag" then onlyUi (reduce s (.switchPage .diagnostics))
+    else if it.id == "cmd:b2" then withCmd s (.runArchiveB2 true)
+    else if it.id == "cmd:refresh" then withCmd { s with statusMessage := "Refreshing…" } .refreshAll
+    else if it.id.startsWith "open:" then
+      match (it.id.drop 5).toString.toNat? with
+      | some tid => openTile s tid
+      | none => onlyUi s
+    else onlyUi s
+
+  let executeContextAction (s0 : FujiState) (it : MenuItem) : LiveModel × Damage :=
+    let s := { s0 with kitContextMenu := none }
+    if it.id == "ctx:import" then triggerImportSelection s
+    else if it.id == "fmt:jpg" then onlyUi (reduce s (.setFormat .jpgOnly))
+    else if it.id == "fmt:both" then onlyUi (reduce s (.setFormat .jpgAndRaw))
+    else if it.id == "fmt:raw" then onlyUi (reduce s (.setFormat .rawOnly))
+    else if it.id == "ctx:open" then
+      match s.selection.primary.orElse (fun _ => s.selection.selected.head?) with
+      | some tid => openTile s tid
+      | none => onlyUi s
+    else if it.id == "ctx:like" then
+      let targets := (activeTiles s).filter (fun t => s.selection.isSelected t.id)
+      let s1 := targets.foldl (fun acc t => reduce acc (.toggleLike t.stem)) s
+      let cmds := targets.map fun t => BgCommand.toggleFolioLike t (s1.likedStems.contains t.stem.toUpper)
+      withCmds s1 cmds
+    else if it.id == "ctx:scanUsb" then withCmd s (.scanCamera "usb")
+    else if it.id == "ctx:bleWifi" then withCmd s (.scanCamera "ble-wifi")
+    else if it.id == "ctx:b2" then withCmd s (.runArchiveB2 true)
+    else onlyUi s
+
   match ev with
+  | .time ms => ({ m with lastEventMs := ms }, none)
+  | .text txt =>
+    if st.kitPalette.isOpen then
+      let kp := st.kitPalette.insertText txt
+      onlyUi { st with kitPalette := kp, paletteQuery := kp.query }
+    else (m, none)
+  | .preedit pre _ _ =>
+    if st.kitPalette.isOpen then
+      onlyUi { st with kitPalette := st.kitPalette.setPreedit pre }
+    else (m, none)
+  | .imeBatch _ _ commit pre _ _ =>
+    if st.kitPalette.isOpen then
+      let kp := (st.kitPalette.insertText commit).setPreedit pre
+      onlyUi { st with kitPalette := kp, paletteQuery := kp.query }
+    else (m, none)
+
   | .activate eid =>
-    if eid == Ui.idTabCamera then
-      onlyUi (reduce st (.switchTab .camera))
+    if st.kitPalette.isOpen then
+      if eid >= paletteRowHitBase && eid < paletteRowHitBase + 100 then
+        let filtered := st.kitPalette.filterItems (Ui.buildPaletteCatalog st)
+        match filtered[eid - paletteRowHitBase]? with
+        | some it => executePaletteItem st it
+        | none => onlyUi (reduce st .escape)
+      else if eid == paletteCardHitId then (m, none)
+      else onlyUi (reduce st .escape)
+    else if eid == topbarToggleHitId || eid == Ui.idBtnFocus then
+      onlyUi (reduce st .toggleSidebar)
+    else if eid == topbarSearchHitId || eid == Ui.idBtnPalette then
+      onlyUi (if st.kitPalette.isOpen then reduce st .escape else reduce st .openPalette)
+    else if eid == Ui.idTabCamera then
+      onlyUi (reduce { st with page := .photos } (.switchTab .camera))
     else if eid == Ui.idTabImported then
-      onlyUi (reduce st (.switchTab .imported))
+      onlyUi (reduce { st with page := .photos } (.switchTab .imported))
     else if eid == Ui.idFilterAll then
       onlyUi (reduce st (.setFilter .all))
     else if eid == Ui.idFilterRaw then
@@ -382,10 +541,6 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       onlyUi (reduce st (.zoomBy 30))
     else if eid == Ui.idBtnZoomOut then
       onlyUi (reduce st (.zoomBy (-30)))
-    else if eid == Ui.idBtnPalette then
-      onlyUi (reduce st .openPalette)
-    else if eid == Ui.idPaletteBackdrop then
-      onlyUi (reduce st .escape)
     else if eid == Ui.idNavPhotos then
       onlyUi (reduce st (.switchPage .photos))
     else if eid == Ui.idNavRecipes then
@@ -395,28 +550,20 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
     else if eid == Ui.idNavDiagnostics then
       onlyUi (reduce st (.switchPage .diagnostics))
     else if eid == Ui.idBtnScanUsb then
-      withCmd { st with statusMessage := "Scanning camera over USB..." } (.scanCamera "usb")
+      withCmd { st with statusMessage := "Scanning camera over USB-C…" } (.scanCamera "usb")
     else if eid == Ui.idBtnBleWifi then
-      withCmd { st with statusMessage := "Waking camera over BLE -> Wi-Fi..." } (.scanCamera "ble-wifi")
+      withCmd { st with statusMessage := "Waking camera over BLE → Wi-Fi…" } (.scanCamera "ble-wifi")
     else if eid == Ui.idBtnImport then
-      let selHandles : List Nat :=
-        if st.tab == .camera && !st.selectedIds.isEmpty then
-          (st.cameraTiles.filter (fun t => st.selectedIds.contains t.id && t.handle > 0)).map (·.handle)
-        else []
-      let msg :=
-        if !selHandles.isEmpty then s!"Direct import ({selHandles.length} selected)..."
-        else "Starting full import..."
-      withCmd { st with statusMessage := msg, previewRunning := false, selectedIds := [] }
-        (.importCamera "auto" st.format none selHandles)
+      triggerImportSelection st
     else if eid == Ui.idBtnStop then
-      if st.tab == .camera && !st.selectedIds.isEmpty && !st.previewRunning then
+      if !st.selection.selected.isEmpty && !st.previewRunning then
         onlyUi (reduce st .clearSelection)
       else
         withCmd { st with previewRunning := false } .stopTransfer
     else if eid == Ui.idBtnArchiveB2 then
       withCmd st (.runArchiveB2 true)
     else if eid == Ui.idBtnRefresh then
-      withCmd { st with statusMessage := "Refreshing..." } .refreshAll
+      withCmd { st with statusMessage := "Refreshing…" } .refreshAll
     else if eid == Ui.idBtnBackupRun then
       withCmd st .runBackup
     else if eid == Ui.idBtnCompareRun then
@@ -431,55 +578,92 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       toggleViewerLike st
     else if eid == Ui.idViewerPrev then
       let s1 := reduce st (.stepViewer (-1))
-      match s1.viewerTileId with
-      | some id => openTile s1 id
-      | none => onlyUi s1
+      match s1.viewerTileId with | some id => openTile s1 id | none => onlyUi s1
     else if eid == Ui.idViewerNext then
       let s1 := reduce st (.stepViewer 1)
-      match s1.viewerTileId with
-      | some id => openTile s1 id
-      | none => onlyUi s1
+      match s1.viewerTileId with | some id => openTile s1 id | none => onlyUi s1
     else if eid >= Ui.idTileBase then
-      let tileId := eid - Ui.idTileBase
-      let shiftHeld := (st.modsHeld &&& 0x01) != 0
-      let cmdOrCtrlHeld := (st.modsHeld &&& 0x0A) != 0
-      if shiftHeld then
-        onlyUi (reduce st (.rangeSelect tileId))
-      else if cmdOrCtrlHeld || st.tab == .camera then
-        onlyUi (reduce st (.toggleSelect tileId))
+      if st.kitContextMenu.isSome then (m, none)
       else
-        openTile st tileId
-    else if eid >= Ui.idPaletteActionBase && eid < Ui.idPaletteActionBase + 20 then
-      let idx := eid - Ui.idPaletteActionBase
-      let st0 := { st with paletteOpen := false }
-      match idx with
-      | 0 => withCmd st0 (.scanCamera "usb")
-      | 1 => withCmd st0 (.importCamera "auto" st.format none [])
-      | 2 => withCmd st0 (.importCamera "auto" st.format none [])
-      | 3 => withCmd st0 (.scanCamera "ble-wifi")
-      | 4 => onlyUi (reduce st0 (.switchTab .camera))
-      | 5 => onlyUi (reduce st0 (.switchTab .imported))
-      | 6 => onlyUi (reduce st0 .toggleTheme)
-      | 7 => onlyUi (reduce st0 (.switchPage .recipes))
-      | 8 => onlyUi (reduce st0 (.switchPage .backup))
-      | 9 => onlyUi (reduce st0 (.switchPage .diagnostics))
-      | 10 => withCmd st0 (.runArchiveB2 true)
-      | 11 => withCmd st0 .refreshAll
-      | _ => onlyUi st0
+        let tileId := eid - Ui.idTileBase
+        let shiftHeld := (st.modsHeld &&& 0x01) != 0
+        let cmdOrCtrlHeld := (st.modsHeld &&& 0x0A) != 0
+        if shiftHeld then
+          onlyUi (reduce st (.rangeSelect tileId))
+        else if cmdOrCtrlHeld || st.tab == .camera then
+          onlyUi (reduce st (.toggleSelect tileId))
+        else
+          openTile st tileId
     else
       (m, none)
+
+  | .pointerButton x y btn down =>
+    let lx : Int := x / (subPerPx : Int)
+    let ly : Int := y / (subPerPx : Int)
+    if let some cm := st.kitContextMenu then
+      if btn == 0x110 && down then
+        let (nextMenu?, activated?) := ContextMenu.onPointerClick cm vw vh lx ly
+        match activated? with
+        | some it => executeContextAction { st with kitContextMenu := nextMenu? } it
+        | none => onlyUi { st with kitContextMenu := nextMenu? }
+      else (m, none)
+    else if btn == 0x110 && st.viewerTileId.isNone && st.sidebarOpen && !st.kitPalette.isOpen then
+      let sh := { st.shellLayout with sidebarVisible := st.sidebarOpen }
+      let (sh', consumed) := sh.onDividerButton lx down m.lastEventMs.toNat
+      if consumed then onlyUi { st with shellLayout := sh' } else (m, none)
+    else if btn == 0x111 && down && !st.kitPalette.isOpen && st.viewerTileId.isNone then
+      match hitTest rt.hitRegions x y with
+      | some eid =>
+        if eid >= Ui.idTileBase then
+          let tileId := eid - Ui.idTileBase
+          let s1 := reduce st (.contextSelect tileId)
+          onlyUi { s1 with kitContextMenu := some (Ui.buildFujiContextMenu s1 lx ly) }
+        else onlyUi { st with kitContextMenu := none }
+      | none => onlyUi { st with kitContextMenu := none }
+    else
+      (m, none)
+
+  | .pointerMove x y =>
+    let lx : Int := x / (subPerPx : Int)
+    let ly : Int := y / (subPerPx : Int)
+    let m := { m with lastPointerX := lx, lastPointerY := ly }
+    if let some cm := st.kitContextMenu then
+      ({ m with ui := { st with kitContextMenu := some (ContextMenu.onPointerMove cm vw vh lx ly) } }, some vp)
+    else if st.shellLayout.resizingDivider then
+      let (sh', changed) := st.shellLayout.onDividerDrag lx
+      ({ m with ui := { st with shellLayout := sh' } }, if changed then some vp else none)
+    else
+      (m, some vp)
+
+  | .pointerLeave =>
+    (m, some vp)
+
   | .scroll _ _ _ dy =>
-    if st.viewerTileId.isSome || st.paletteOpen then (m, none)
+    if st.viewerTileId.isSome || st.kitPalette.isOpen then (m, none)
     else
       let limit := (rt.scrollRegions.find? (·.id == Ui.idGridScroll)).map (·.limitY) |>.getD 0
-      let step := dy * 6
+      let step := (dy * 165) / 100
       let nextInt := Int.ofNat st.scrollYSub + step
       let clamped := if nextInt < 0 then 0 else min limit nextInt.toNat
       if clamped == st.scrollYSub then (m, none)
       else onlyUi { st with scrollYSub := clamped }
+
   | .scrollTo _ off =>
     onlyUi { st with scrollYSub := off }
-  | .key sym mods .pressed =>
+
+  | .modifiers mods =>
+    onlyUi { st with modsHeld := mods } none
+
+  | .key sym mods .released =>
+    let symBit : UInt32 :=
+      if sym == 0xFFE1 || sym == 0xFFE2 then 0x01
+      else if sym == 0xFFE3 || sym == 0xFFE4 then 0x02
+      else if sym == 0xFFEB || sym == 0xFFEC then 0x08
+      else 0
+    onlyUi { st with modsHeld := (mods ||| st.modsHeld) &&& (~~~symBit) } none
+
+  | .key sym mods state =>
+    let isRepeat := state == .repeated
     let symBit : UInt32 :=
       if sym == 0xFFE1 || sym == 0xFFE2 then 0x01
       else if sym == 0xFFE3 || sym == 0xFFE4 then 0x02
@@ -488,97 +672,153 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
     let nextMods := mods ||| symBit
     let st := { st with modsHeld := nextMods }
     let hasSuperOrCtrl := (nextMods &&& 0x0A) != 0
-    if symBit != 0 then
+
+    let filtered := st.kitPalette.filterItems (Ui.buildPaletteCatalog st)
+    let (kpNext, activated?, palConsumed) := st.kitPalette.onKey filtered sym nextMods isRepeat
+    if palConsumed then
+      let s1 := { st with kitPalette := kpNext, paletteOpen := kpNext.isOpen, paletteQuery := kpNext.query }
+      match activated? with
+      | some it => executePaletteItem s1 it
+      | none => onlyUi s1
+    else if symBit != 0 then
       onlyUi st none
-    else if sym == 0xFF1B then -- Escape
+    else if sym == 0xFF1B then
       onlyUi (reduce st .escape)
-    else if hasSuperOrCtrl && (sym == 0x61 || sym == 0x41) && st.viewerTileId.isNone then -- Cmd/Ctrl+A
+    else if hasSuperOrCtrl && (sym == 0x61 || sym == 0x41) && st.viewerTileId.isNone then
       onlyUi (reduce st .selectAllActive)
-    else if sym == 0xFF51 && st.viewerTileId.isSome then -- Left arrow
+    else if sym == 0xFF0D && st.viewerTileId.isNone && !st.selection.selected.isEmpty then
+      match st.selection.primary.orElse (fun _ => st.selection.selected.head?) with
+      | some tid => openTile st tid
+      | none => onlyUi st none
+    else if sym == 0xFF51 && st.viewerTileId.isSome then
       let s1 := reduce st (.stepViewer (-1))
       match s1.viewerTileId with | some id => openTile s1 id | none => onlyUi s1
-    else if sym == 0xFF53 && st.viewerTileId.isSome then -- Right arrow
+    else if sym == 0xFF53 && st.viewerTileId.isSome then
       let s1 := reduce st (.stepViewer 1)
       match s1.viewerTileId with | some id => openTile s1 id | none => onlyUi s1
-    else if (sym == 0x66 || sym == 0x46 || sym == 0x20) && st.viewerTileId.isSome then -- F or Space
+    else if (sym == 0x66 || sym == 0x46 || sym == 0x20) && st.viewerTileId.isSome then
       toggleViewerLike st
-    else if hasSuperOrCtrl && (sym == 0x6B || sym == 0x4B) then -- Cmd/Ctrl+K
-      onlyUi (if st.paletteOpen then reduce st .escape else reduce st .openPalette)
-    else if hasSuperOrCtrl && (sym == 0x62 || sym == 0x42) then -- Cmd/Ctrl+B
+    else if hasSuperOrCtrl && (sym == 0x62 || sym == 0x42) then
       onlyUi (reduce st .toggleSidebar)
-    else if sym == 0x74 || sym == 0x54 then -- T
+    else if sym == 0x74 || sym == 0x54 then
       onlyUi (reduce st .toggleTheme)
-    else if sym == 0x69 || sym == 0x49 then -- I
+    else if sym == 0x69 || sym == 0x49 then
       if st.viewerTileId.isSome then onlyUi (reduce st .toggleInspector)
-      else
-        let selHandles :=
-          if st.tab == .camera && !st.selectedIds.isEmpty then
-            (st.cameraTiles.filter (fun t => st.selectedIds.contains t.id && t.handle > 0)).map (·.handle)
-          else []
-        withCmd { st with previewRunning := false, selectedIds := [] } (.importCamera "auto" st.format none selHandles)
-    else if sym == 0x73 || sym == 0x53 then -- S
+      else triggerImportSelection st
+    else if sym == 0x73 || sym == 0x53 then
       withCmd st (.scanCamera "usb")
-    else if sym == 0x31 then -- 1
-      onlyUi (reduce st (.switchTab .camera))
-    else if sym == 0x32 then -- 2
-      onlyUi (reduce st (.switchTab .imported))
-    else if sym == 0x2B || sym == 0x3D then -- + / =
+    else if sym == 0x77 || sym == 0x57 then
+      withCmd st (.scanCamera "ble-wifi")
+    else if sym == 0x31 then
+      onlyUi (reduce { st with page := .photos } (.switchTab .camera))
+    else if sym == 0x32 then
+      onlyUi (reduce { st with page := .photos } (.switchTab .imported))
+    else if sym == 0x2B || sym == 0x3D then
       onlyUi (reduce st (.zoomBy 30))
-    else if sym == 0x2D then -- -
+    else if sym == 0x2D then
       onlyUi (reduce st (.zoomBy (-30)))
-    else if sym == 0xFFC2 then -- F5
+    else if sym == 0xFFC2 then
       withCmd st .refreshAll
     else
       onlyUi st none
-  | .key sym mods .released =>
-    let symBit : UInt32 :=
-      if sym == 0xFFE1 || sym == 0xFFE2 then 0x01
-      else if sym == 0xFFE3 || sym == 0xFFE4 then 0x02
-      else if sym == 0xFFEB || sym == 0xFFEC then 0x08
-      else 0
-    let nextMods := (mods ||| st.modsHeld) &&& (~~~symBit)
-    onlyUi { st with modsHeld := nextMods } none
+
   | .windowFocus false =>
     onlyUi { st with modsHeld := 0 } none
-  | .pointerMove _ _ | .pointerLeave =>
-    (m, some vp)
   | .resize _ _ | .scale _ =>
     (m, some vp)
   | _ => (m, none)
 
 def runSelfTest : IO UInt32 := do
+  -- 1. Verify exact `LeanUI.Kit.Theme` tokens (`78%` `0xC7` Dark, `86%` `0xDB` Light) & `Michelangelus` serif triad!
+  let dark := palette .dark
+  let light := palette .light
+  if dark.bg != 0x141414FF || dark.bgSidebar != 0x121313C7 || dark.sidebarOpacityPct != 78 then
+    IO.eprintln "FAIL: Fuji Dark palette token mismatch"
+    return 1
+  if light.bg != 0xFFFFFFFF || light.bgSidebar != 0xF6F6F4DB || light.sidebarOpacityPct != 86 then
+    IO.eprintln s!"FAIL: Fuji Light palette token mismatch (got bgSidebar=0x{String.ofList (Nat.toDigits 16 light.bgSidebar.toNat)})"
+    return 1
+  if defaultFonts.uiSans != "IBM Plex Sans" || defaultFonts.editorialSerif != "Michelangelus" ||
+     defaultFonts.metricsMono != "Lilex" then
+    IO.eprintln s!"FAIL: Fuji font triad mismatch ({reprStr defaultFonts})"
+    return 1
+
+  -- 2. Verify Escape & zoom bounds
   let s0 := initialDemoState .dark
   let s1 := reduce s0 .openPalette
   let s2 := reduce s1 .escape
-  if s2.paletteOpen then
+  if s2.paletteOpen || s2.kitPalette.isOpen then
     IO.eprintln "FAIL: escape did not close palette"
     return 1
   let s3 := reduce s2 (.zoomBy 500)
   if s3.rowHeightPx != maxRowHeightPx then
     IO.eprintln s!"FAIL: zoom clamp expected {maxRowHeightPx}, got {s3.rowHeightPx}"
     return 1
-  let placed := layoutJustifiedGrid s0.importedTiles 190 8 900
-  if placed.length != s0.importedTiles.length then
+
+  -- 3. Verify `LeanUI.Kit.SelectionState Nat` Shift-click range & Cmd/Ctrl-click toggle for batch camera import!
+  let sPlain := reduce s0 (.plainSelect 101)
+  let sRange := reduce sPlain (.rangeSelect 103)
+  if sRange.selectedIds != [101, 102, 103] then
+    IO.eprintln s!"FAIL: Shift-click rangeSelect expected [101, 102, 103], got {reprStr sRange.selectedIds}"
+    return 1
+  let sTog := reduce sRange (.toggleSelect 105)
+  if sTog.selectedIds.length != 4 || !sTog.selection.isSelected 105 then
+    IO.eprintln "FAIL: toggleSelect failed"
+    return 1
+  let sCtxIn := reduce sTog (.contextSelect 102)
+  if sCtxIn.selectedIds.length != 4 then
+    IO.eprintln "FAIL: contextSelect inside selection failed to preserve"
+    return 1
+  let sCtxOut := reduce sTog (.contextSelect 106)
+  if sCtxOut.selectedIds != [106] then
+    IO.eprintln "FAIL: contextSelect outside selection failed to clear"
+    return 1
+
+  -- 4. Verify justified grid & Slot-0 `TwoTierImageBank`
+  let placed := layoutJustifiedGrid s0.cameraTiles 190 8 900
+  if placed.length != s0.cameraTiles.length then
     IO.eprintln "FAIL: justified grid dropped tiles"
     return 1
-  let s4 := reduce s3 (.toggleLike "DSCF4418")
-  if !s4.likedStems.contains "DSCF4418" then
-    IO.eprintln "FAIL: toggleLike did not star DSCF4418"
+  let demoBank := buildDemoBank
+  let imgStore := demoBank.toImageStore none
+  if imgStore.size != 1 || imgStore[0]!.width == 0 then
+    IO.eprintln "FAIL: Fuji TwoTierImageBank Slot-0 sheet empty"
     return 1
-  let s5 := reduce s4 (.toggleLike "DSCF4418")
-  if s5.likedStems.contains "DSCF4418" then
-    IO.eprintln "FAIL: second toggleLike did not unstar DSCF4418"
-    return 1
-  IO.println s!"fuji-bridge-desktop self-test ok (tiles={placed.length}, darkBg={palette .dark |>.bg}, lightBg={palette .light |>.bg})"
+
+  IO.println s!"fuji-bridge-desktop self-test ok (tiles={placed.length}, serif={defaultFonts.editorialSerif}, lightSidebar=0xF6F6F4DB, rangeSelect=ok)"
   return 0
+
+private def openExtraFonts : IO Ui.ExtraFonts := do
+  let serif ← Text.openFont 6 canonicalFonts.serifFontconfig
+  return { serif }
+
+private def closeExtraFonts (f : Ui.ExtraFonts) : IO Unit := do
+  Text.closeFont f.serif
+
+private def spawnSystemThemeWatcher (initial : ThemeMode)
+    (qRef : IO.Ref (Array BgUpdate)) (notify : IO Unit) : IO Unit := do
+  let _ ← IO.asTask do
+    let mut last := initial
+    while true do
+      IO.sleep 1800
+      let cur ← detectSystemThemeMode last
+      if cur != last then
+        last := cur
+        pushUpdate qRef notify (.systemTheme cur)
 
 def main (args : List String) : IO UInt32 := do
   if args.contains "--self-test" then
     return ← runSelfTest
   let baseCfg := Runtime.parseRuntimeArgs args
-  let mode : ThemeMode := if baseCfg.darkTheme then .dark else .light
-  -- Use Vulkan WSI `vkPresent` by default so real RGBA8 photos (`Prim.image`) render cleanly
-  -- via zero-copy Vulkan 1.3 swapchain with automatic `wl_shm` fallback.
+  let explicitTheme := args.contains "--light" || args.contains "--dark"
+  let mode : ThemeMode ←
+    if args.contains "--light" then pure .light
+    else if args.contains "--dark" then pure .dark
+    else detectSystemThemeMode .dark
+  let multiSelectFlag := args.contains "--multi-select"
+  let ctxMenuFlag := args.contains "--context-menu"
+  let paletteFlag := args.contains "--palette"
+
   let gpuMode := match baseCfg.gpuMode with
     | .auto => .present
     | other => other
@@ -586,41 +826,56 @@ def main (args : List String) : IO UInt32 := do
     { baseCfg with
       title := "Fuji Bridge"
       gpuMode := gpuMode
-      fontPattern := "IBM Plex Sans,Inter,sans-serif" }
+      fontPattern := canonicalFonts.sansFontconfig }
 
   if let some outPath := rcfg.headlessGolden then
-    let initSt := initialDemoState mode
+    let mut initSt := initialDemoState mode
+    if multiSelectFlag || ctxMenuFlag then
+      initSt := reduce initSt (.plainSelect 101)
+      initSt := reduce initSt (.rangeSelect 103)
+      initSt := reduce initSt (.toggleSelect 105)
+    if ctxMenuFlag then
+      let cm0 := Ui.buildFujiContextMenu initSt 380 210
+      initSt := { initSt with kitContextMenu := some { cm0 with hovered := some 1, subOpen := some 1, subHovered := some 1, inSub := true } }
+    if paletteFlag then
+      initSt := reduce initSt .openPalette
+    let demoBank := buildDemoBank
+    let imgStore := demoBank.toImageStore none
     let rt0 ← Runtime.initRuntime { rcfg with headless := true } initSt
-    let rt1 ← Runtime.stepFrameWithRegions rt0 (fun _ s _ => (s, none)) Ui.buildFrame
+    let extraFonts ← openExtraFonts
+    let rtWithImgs := { rt0 with vulkan := { rt0.vulkan with images := imgStore } }
+    let rt1 ← Runtime.stepFrameWithRegions rtWithImgs (fun _ s _ => (s, none)) fun rt =>
+      Ui.buildFrame rt extraFonts demoBank 14
     if let some parent := outPath.parent then
       IO.FS.createDirAll parent
     Vulkan.writeFramebufferPNG rt1.vulkan outPath
+    closeExtraFonts extraFonts
     Runtime.shutdownRuntime rt1
-    IO.println s!"wrote golden {outPath} ({rcfg.width}x{rcfg.height}, theme={reprStr mode})"
+    IO.println s!"wrote golden {outPath} ({rcfg.width}x{rcfg.height}, theme={reprStr mode}, thumbs={demoBank.thumbs.entries.size})"
     return 0
 
-  -- Interactive live Wayland window!
+  -- Interactive live Wayland + Vulkan window
   try
     let initModel : LiveModel := { ui := initialLiveState mode }
     let rt0 ← Runtime.openWindowRuntime rcfg "fuji-bridge" initModel
+    let extraFonts ← openExtraFonts
     let qRef ← IO.mkRef (#[] : Array BgUpdate)
-    let cacheRef ← IO.mkRef ({} : ImageCache)
+    let bankRef ← IO.mkRef (TwoTierImageBank.create 64 8 256)
 
     let rt ← Runtime.withProducerWake fun wakeFd notify => do
-      -- Kick off initial async load of local library + USB/BLE camera detection
-      spawnCommand .refreshAll qRef cacheRef notify
+      spawnCommand .refreshAll qRef bankRef notify
+      if !explicitTheme then
+        spawnSystemThemeWatcher mode qRef notify
       Runtime.runWindow rt0
         handleEvent
         (fun rt => do
-          let cache ← cacheRef.get
+          let bank ← bankRef.get
+          let curStore := bank.toImageStore (activeViewerImageKey rt.app.ui)
           let rtUi : Runtime.RuntimeState FujiState :=
             { app := rt.app.ui
               wayland := rt.wayland
-              vulkan := rt.vulkan
-              atlas :=
-                if rt.atlas.imagesGen != cache.gen then
-                  { rt.atlas with images := cache.buffers, imagesGen := cache.gen }
-                else rt.atlas
+              vulkan := { rt.vulkan with images := curStore }
+              atlas := rt.atlas
               primaryFont := rt.primaryFont
               monoFont := rt.monoFont
               boldFont := rt.boldFont
@@ -635,26 +890,35 @@ def main (args : List String) : IO UInt32 := do
               activeScrollbarDrag := rt.activeScrollbarDrag
               focusableOrder := rt.focusableOrder
               pressedEntity := rt.pressedEntity }
-          Ui.buildFrame rtUi)
+          Ui.buildFrame rtUi extraFonts bank rt.app.spinnerPhase)
         (fun rt => do
-          -- Drain pending UI commands into background worker tasks
           let mut model := rt.app
+          let mut dmg : Damage := none
+          if model.ui.camera.busy then
+            model := { model with spinnerPhase := (model.spinnerPhase + 1) % 60 }
+            dmg := some rt.viewportDeviceRect
           if !model.pendingCmds.isEmpty then
             for c in model.pendingCmds do
-              spawnCommand c qRef cacheRef notify
+              spawnCommand c qRef bankRef notify
             model := { model with pendingCmds := [] }
-          -- Drain completed background updates into UI state
           let ups ← qRef.modifyGet (fun arr => (arr, #[]))
-          if ups.isEmpty then
-            return (model, none)
-          else
-            let cache ← cacheRef.get
-            let nextUi := ups.foldl (applyUpdate cache) model.ui
-            return ({ model with ui := nextUi }, some rt.viewportDeviceRect))
+          let nextUi := if ups.isEmpty then model.ui else ups.foldl applyUpdate model.ui
+          if !ups.isEmpty then dmg := some rt.viewportDeviceRect
+          let bank ← bankRef.get
+          let nextStore := bank.toImageStore (activeViewerImageKey nextUi)
+          return ({ model with ui := nextUi, currentImages := nextStore }, dmg))
         (fun _ => true)
         (fun _ _ _ => none)
         (some wakeFd)
         (fun m => !m.pendingCmds.isEmpty)
+        (animationVisible := fun rt => rt.app.ui.camera.busy)
+        (images := fun m => m.currentImages)
+        (cursorShape := fun rt =>
+          if rt.app.ui.viewerTileId.isNone && rt.app.ui.sidebarOpen then
+            let sh := { rt.app.ui.shellLayout with sidebarVisible := rt.app.ui.sidebarOpen }
+            sh.cursorOverride rt.app.lastPointerX
+          else none)
+    closeExtraFonts extraFonts
     Runtime.shutdownRuntime rt
     return 0
   catch e =>

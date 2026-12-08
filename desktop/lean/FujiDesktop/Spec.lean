@@ -1,6 +1,7 @@
 import FujiDesktop.Theme
 import FujiDesktop.State
 import FujiDesktop.GridLayout
+import LeanUI.Spec.SelectionSpec
 /-!
 # FujiDesktop.Spec — Kernel-checked UI contracts (`0 sorryAx`, `0 native_decide`)
 
@@ -26,17 +27,31 @@ theorem reduce_zoom_bounds (s : FujiState) (delta : Int) :
   simp only [reduce]
   exact clampRowHeight_bounds _
 
-theorem escape_closes_palette_first (s : FujiState) (h : s.paletteOpen = true) :
+theorem escape_closes_palette_first (s : FujiState)
+    (hc : s.kitContextMenu = none) (h : s.paletteOpen = true) :
     (reduce s .escape).paletteOpen = false ∧
     (reduce s .escape).viewerTileId = s.viewerTileId ∧
     (reduce s .escape).selectedIds = s.selectedIds := by
-  simp [reduce, h]
+  simp [reduce, hc, h]
 
 theorem escape_closes_viewer_when_palette_closed (s : FujiState)
-    (hp : s.paletteOpen = false) (hv : s.viewerTileId.isSome = true) :
+    (hc : s.kitContextMenu = none) (hp : s.paletteOpen = false) (hkp : s.kitPalette.isOpen = false)
+    (hv : s.viewerTileId.isSome = true) :
     (reduce s .escape).viewerTileId = none ∧
     (reduce s .escape).selectedIds = s.selectedIds := by
-  simp [reduce, hp, hv]
+  simp [reduce, hc, hp, hkp, hv]
+
+theorem rangeSelect_includes_both_endpoints (s : FujiState) (anc target : Nat)
+    (hanc : s.selection.anchor = some anc)
+    (hmemA : anc ∈ (activeTiles s).map (·.id))
+    (hmemT : target ∈ (activeTiles s).map (·.id)) :
+    anc ∈ (reduce s (.rangeSelect target)).selectedIds ∧
+    target ∈ (reduce s (.rangeSelect target)).selectedIds := by
+  have hsel : (reduce s (.rangeSelect target)).selectedIds =
+      (s.selection.shiftClick ((activeTiles s).map (·.id)) target).selected := rfl
+  rw [hsel]
+  generalize (activeTiles s).map (·.id) = order at hmemA hmemT ⊢
+  exact LeanUI.Kit.SelectionSpec.shiftClick_includes_both s.selection order anc target hanc hmemA hmemT
 
 theorem filterTiles_subset (flt : LibraryFilter) (tiles : List PhotoTile) (t : PhotoTile)
     (hmem : t ∈ filterTiles flt tiles) : t ∈ tiles := by

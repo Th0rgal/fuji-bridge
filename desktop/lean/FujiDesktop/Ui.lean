@@ -2,15 +2,36 @@ import LeanUI.Defs
 import LeanUI.Kernel
 import LeanUI.Text
 import LeanUI.Runtime
+import LeanUI.Kit
+import LeanUI.Kit.Shaper
 import FujiDesktop.Theme
 import FujiDesktop.State
 import FujiDesktop.GridLayout
 /-!
-# FujiDesktop.Ui — Pure Lean 4 + `LeanUI` scene builder (Orb Obsidian Dark & Quiet Ink Light)
+# FujiDesktop.Ui — `LeanUI.Kit.AppShell` + Slot-0 `TwoTierImageBank` + Multi-Select Camera Importer
+
+Migrated onto `Th0rgal/lean-ui` (`LeanUI.Kit` + `LeanUI.Kit.Media` + `LeanUI.Kit.Selection`):
+- Resizable `220px` (`160..420px`, `±4px` divider grab & double-click reset) frosted sidebar (`78%`
+  `#121313` `0xC7` Dark / `86%` `#F6F6F4` `0xDB` Light), `35px` aligned topbar, uniform `30px`/`9px`
+  `SidebarTree` rows, and live 60-step spinner during USB-C / BLE→Wi-Fi camera card scans & transfers.
+- Canonical `Michelangelus` editorial serif headers + `Lilex` (`tnum`) camera telemetry & speed badges.
+- HarfBuzz-measured pill & button centering (`LeanUI.Kit.Toolbar` + `Text.layoutTextRun`, zero `len * 56 / 100`).
+- `LeanUI.Kit.SelectionState Nat` multi-selection highlights (`Shift-click` range, `Cmd/Ctrl-click` toggle)
+  + theme-adaptive 2-level `LeanUI.Kit.ContextMenu` and `560px` `CommandPalette`.
 -/
 namespace FujiDesktop.Ui
 
 open LeanUI
+open LeanUI.Kit
+open LeanUI.Kit.Theme
+open LeanUI.Kit.Icons
+open LeanUI.Kit.SidebarTree
+open LeanUI.Kit.Toolbar
+open LeanUI.Kit.ContextMenu
+open LeanUI.Kit.CommandPalette
+open LeanUI.Kit.Media
+open LeanUI.Kit.AppShell
+open LeanUI.Kit.Shaper
 
 -- Stable EntityIds for interactive controls
 def idTabCamera : EntityId := 10
@@ -38,15 +59,26 @@ def idNavDiagnostics : EntityId := 33
 def idBtnBackupRun : EntityId := 34
 def idBtnCompareRun : EntityId := 35
 def idBtnSpeedTest : EntityId := 36
+def idBtnFocus : EntityId := 37
 def idViewerClose : EntityId := 40
 def idViewerPrev : EntityId := 41
 def idViewerNext : EntityId := 42
 def idViewerInspector : EntityId := 43
 def idViewerLike : EntityId := 44
 def idGridScroll : EntityId := 50
-def idPaletteBackdrop : EntityId := 60
-def idPaletteActionBase : EntityId := 70
 def idTileBase : EntityId := 10000
+
+structure ExtraFonts where
+  serif : Text.FontHandle
+  deriving Inhabited
+
+def kitFontsOf {σ : Type} (rt : Runtime.RuntimeState σ) (extra : ExtraFonts) : KitFontBank :=
+  { sans := rt.primaryFont
+    sansMedium := rt.mediumFont
+    sansSemibold := rt.semiboldFont
+    sansBold := rt.boldFont
+    serif := extra.serif
+    mono := rt.monoFont }
 
 def formatBytes (n : Nat) : String :=
   if n >= 1048576 then
@@ -59,7 +91,64 @@ def formatBytes (n : Nat) : String :=
 
 def truncateStr (s : String) (maxChars : Nat) : String :=
   if s.length <= maxChars then s
+  else if maxChars <= 1 then "…"
   else (s.take (maxChars - 1)).toString ++ "…"
+
+/-- Build `LeanUI.Kit.CommandPalette` catalog for Fuji Bridge v2. -/
+def buildPaletteCatalog (st : FujiState) : Array PaletteItem := Id.run do
+  let selCount := st.selection.count
+  let impTitle :=
+    if selCount > 0 then s!"Import {selCount} Selected ({st.format.label})"
+    else s!"Import All Camera Shots ({st.format.label})"
+  let mut items : Array PaletteItem := #[
+    { id := "cmd:scanUsb", title := "Scan Camera Card (USB-C PTP)", subtitle := "Stream instant thumbnails from Fujifilm X-series", icon := "usb", shortcut := "S" },
+    { id := "cmd:import", title := impTitle, subtitle := "Transfer RAW/JPEG over USB-C or Wi-Fi", icon := "download", shortcut := "I" },
+    { id := "cmd:bleWifi", title := "Wake Camera via BLE → Wi-Fi", subtitle := "Wireless PTP transfer from X100VI / X-T5", icon := "wifi", shortcut := "W" },
+    { id := "tab:camera", title := "Switch Tab: Camera Card", subtitle := s!"{st.cameraTiles.length} card frames", icon := "camera", shortcut := "1" },
+    { id := "tab:imported", title := "Switch Tab: Local Library", subtitle := s!"{st.importedTiles.length} imported shots", icon := "grid", shortcut := "2" },
+    { id := "cmd:selectAll", title := "Select All Visible Shots", subtitle := "Batch RAW/JPEG import or B2 archive", icon := "check", shortcut := "⌘A" },
+    { id := "cmd:theme", title := "Toggle Dark / Light Appearance", subtitle := "Syncs live with XDG Desktop Portal", icon := if st.theme.isDark then "sun" else "moon", shortcut := "T" },
+    { id := "page:recipes", title := "Open Fujifilm MakerNote Recipes", subtitle := s!"{st.recipes.length} film simulation recipes", icon := "film", shortcut := "R" },
+    { id := "page:backup", title := "Open BLE Camera Settings Backup", subtitle := "~33 KB camera & custom Q-menu snapshot", icon := "cloud", shortcut := "B" },
+    { id := "page:diag", title := "Open Hardware & PTP Diagnostics", subtitle := "USB speed benchmark & VirtualBody compare", icon := "sliders", shortcut := "D" },
+    { id := "cmd:b2", title := "Archive Library to Backblaze B2 (Dry-Run)", subtitle := "Verify content-addressed SHA-256 vault", icon := "upload", shortcut := "A" },
+    { id := "cmd:refresh", title := "Refresh Library & Camera Status", subtitle := "Re-probe USB-C & BLE cameras", icon := "refresh", shortcut := "F5" }
+  ]
+  for t in (activeTiles st).take 8 do
+    items := items.push {
+      id := s!"open:{t.id}"
+      title := t.stem
+      subtitle := s!"{if t.recipeFilm.isEmpty then "Fujifilm" else t.recipeFilm} · {if t.hasRaw && t.hasJpeg then "JPEG + RAF" else if t.hasRaw then "RAF" else "JPEG"}"
+      icon := "photo"
+    }
+  return items
+
+/-- Build theme-adaptive 2-level `LeanUI.Kit.ContextMenu` for batch RAW/JPEG camera import & library actions. -/
+def buildFujiContextMenu (st : FujiState) (x y : Int) : ContextMenuState :=
+  let count := max 1 st.selection.count
+  let suffix := if count > 1 then s!" ({count})" else ""
+  let fmtSub : Array MenuItem := #[
+    MenuItem.action "fmt:jpg" "JPEG Only" "photo" "" (checked := st.format == .jpgOnly),
+    MenuItem.action "fmt:both" "JPEG + RAF" "film" "" (checked := st.format == .jpgAndRaw),
+    MenuItem.action "fmt:raw" "RAF Only" "film" "" (checked := st.format == .rawOnly)
+  ]
+  { x := x
+    y := y
+    items := #[
+      MenuItem.action "ctx:import" (s!"Import{suffix} ({st.format.label})") "download" "I",
+      MenuItem.folderSubmenu "ctx:fmt" "Import Format" fmtSub "sliders",
+      MenuItem.separator,
+      MenuItem.action "ctx:open" "Open Preview" "expand" "↵",
+      MenuItem.action "ctx:like" ("Star" ++ suffix ++ " in Folio") "heart" "F",
+      MenuItem.separator,
+      MenuItem.action "ctx:scanUsb" "Rescan USB-C Card" "usb" "S",
+      MenuItem.action "ctx:bleWifi" "BLE → Wi-Fi Wake" "wifi" "W",
+      MenuItem.action "ctx:b2" "Verify B2 Archive" "cloud" "A"
+    ] }
+
+-- =============================================================================
+-- Scene Builder Helpers (for custom grid tiles, recipe cards & `#0B0B0C` Lightbox)
+-- =============================================================================
 
 private structure Builder where
   sc : Nat
@@ -97,497 +186,264 @@ private def drawText (b : Builder) (font : Text.FontHandle) (pt : Nat)
   let (ac', _, glyphs) ← Text.layoutTextRun b.ac font (pt * subPerPx) b.sc (sub x) (sub y) col txt features
   return { b with ac := ac', prims := b.prims ++ glyphs }
 
-private def drawPill (b : Builder) (font : Text.FontHandle) (id : EntityId)
-    (x y w h : Int) (label : String) (active hovered : Bool)
-    (bgNorm bgAct bgHov border fgNorm fgAct : Color) (pt : Nat := 12) : IO Builder := do
-  let fill := if active then bgAct else if hovered then bgHov else bgNorm
-  let fg := if active then fgAct else fgNorm
-  let b1 := pushQuad b x y w h fill 6 1 border
-  let b2 := pushHit b1 id x y w h
-  let textX := x + 10
-  let textY := y + (h / 2) + 4
-  drawText b2 font pt textX textY fg label
+private def drawTextAdv (b : Builder) (font : Text.FontHandle) (pt : Nat)
+    (x y : Int) (col : Color) (txt : String) (features : String := "") : IO (Builder × Int) := do
+  if txt.isEmpty || font.facePtr == 0 then return (b, 0)
+  let (ac', advSub, glyphs) ← Text.layoutTextRun b.ac font (pt * subPerPx) b.sc (sub x) (sub y) col txt features
+  return ({ b with ac := ac', prims := b.prims ++ glyphs }, advSub / (subPerPx : Int))
+
+/-- Exact HarfBuzz-measured horizontal text centering (zero `len * 56 / 100` heuristics!). -/
+private def drawCenteredText (b : Builder) (font : Text.FontHandle) (pt : Nat)
+    (x y w h : Int) (col : Color) (txt : String) (features : String := "") : IO Builder := do
+  if txt.isEmpty || font.facePtr == 0 then return b
+  let (ac1, advSub, _) ← Text.layoutTextRun b.ac font (pt * subPerPx) b.sc 0 0 col txt features
+  let txSub := sub x + max (sub 8) ((sub w - advSub) / 2)
+  let tySub := sub y + (sub h) / 2 + sub (pt / 3 + 1)
+  let (ac2, _, glyphs) ← Text.layoutTextRun ac1 font (pt * subPerPx) b.sc txSub tySub col txt features
+  return { b with ac := ac2, prims := b.prims ++ glyphs }
 
 private def drawButton (b : Builder) (font : Text.FontHandle) (id : EntityId)
     (x y w h : Int) (label : String) (hovered : Bool)
-    (fill fillHov border fg : Color) (pt : Nat := 13) (rad : Nat := 8) : IO Builder := do
+    (fill fillHov border fg : Color) (pt : Nat := 12) (rad : Nat := 7) : IO Builder := do
   let f := if hovered then fillHov else fill
   let b1 := pushQuad b x y w h f rad (if border == 0 then 0 else 1) border
   let b2 := pushHit b1 id x y w h
-  let estW : Int := (label.length : Int) * (pt : Int) * 56 / 100
-  let tx := max (x + 10) (x + (w - estW) / 2)
-  let ty := y + (h / 2) + 5
-  drawText b2 font pt tx ty fg label
+  drawCenteredText b2 font pt x y w h fg label
 
-def paletteActions : List (String × String) :=
-  [ ("Scan Camera (USB)", "S")
-  , ("Import Selected / All", "I")
-  , ("Import All New", "Shift+I")
-  , ("Connect Camera via BLE -> Wi-Fi", "W")
-  , ("Switch Tab: Camera", "1")
-  , ("Switch Tab: Imported", "2")
-  , ("Toggle Dark / Light Theme", "T")
-  , ("Open Recipes", "R")
-  , ("Open Settings Backup", "B")
-  , ("Open Diagnostics", "D")
-  , ("Archive Library to B2 (Dry-Run)", "A")
-  , ("Refresh Library", "F5")
+private def drawKitIconInBox (b : Builder) (name : String) (x y w h : Int)
+    (sizeLogical : Nat) (col : Color) (strokeTenths : Nat := 15) : Builder :=
+  let box := devRect b.sc x y w h
+  let iconPx := max 8 (pxN b.sc sizeLogical)
+  let stViewbox := max 44 (min 84 (strokeTenths * 4))
+  let (ac', entry) := b.ac.getOrRasterizeIcon (LeanUI.Kit.Icons.iconPaths name) iconPx iconPx stViewbox
+  let ix := box.x + (box.w - (iconPx : Int)) / 2
+  let iy := box.y + (box.h - (iconPx : Int)) / 2
+  let dst : Rect := { x := ix, y := iy, w := iconPx, h := iconPx }
+  { b with ac := ac', prims := b.prims.push (.mask entry.page entry.uv dst col) }
+
+-- =============================================================================
+-- `LeanUI.Kit.SidebarTree` & `LeanUI.Kit.Toolbar` Builders
+-- =============================================================================
+
+private def activeSidebarId (st : FujiState) : String :=
+  match st.page with
+  | .photos => if st.tab == .camera then "tab:camera" else "tab:imported"
+  | .recipes => "nav:recipes"
+  | .backup => "nav:backup"
+  | .diagnostics => "nav:diag"
+
+private def buildFujiSidebarRows (st : FujiState) : Array SidebarRow := Id.run do
+  let camTitle :=
+    if !st.usbCameraName.isEmpty then truncateStr st.usbCameraName 18
+    else if !st.bleCameraName.isEmpty then truncateStr st.bleCameraName 18
+    else if st.camera.cameraName != "No camera" then st.camera.cameraName
+    else "Camera Card"
+  let camBadgeTxt :=
+    if st.camera.busy && st.camera.totalCount > 0 then s!"{st.camera.doneCount}/{st.camera.totalCount}"
+    else if st.cameraTiles.length > 0 then toString st.cameraTiles.length
+    else ""
+  let linkIcon :=
+    if st.camera.link == .wifi then "wifi"
+    else if st.camera.link == .usb || !st.usbCameraName.isEmpty then "usb"
+    else "camera"
+  let battShortcut :=
+    match st.camera.batteryPct with
+    | some pct => s!"{pct}%"
+    | none => ""
+
+  let mut rows : Array SidebarRow := #[
+    { widgetId := idTabCamera, id := "tab:camera", kind := .nav, title := camTitle, icon := linkIcon,
+      isRunning := st.camera.busy, badgeText := camBadgeTxt, shortcut := battShortcut },
+    { widgetId := idTabImported, id := "tab:imported", kind := .nav, title := "Local Library", icon := "grid",
+      badge := some st.importedTiles.length },
+    { widgetId := idNavRecipes, id := "nav:recipes", kind := .nav, title := "Fuji Recipes", icon := "film",
+      badge := if st.recipes.isEmpty then none else some st.recipes.length },
+    { widgetId := idNavBackup, id := "nav:backup", kind := .nav, title := "BLE Backup", icon := "cloud",
+      badge := if st.backups.isEmpty then none else some st.backups.length },
+    { widgetId := idNavDiagnostics, id := "nav:diag", kind := .nav, title := "Diagnostics", icon := "sliders" },
+    { widgetId := 9101, id := "sec:transfer", kind := .sectionHeader, title := "CAMERA TRANSFER" },
+    { widgetId := idBtnScanUsb, id := "act:scanUsb", kind := .item, title := "Scan USB-C Card", icon := "usb", shortcut := "S" },
+    { widgetId := idBtnBleWifi, id := "act:bleWifi", kind := .item, title := "BLE → Wi-Fi Wake", icon := "wifi", shortcut := "W" },
+    { widgetId := 9102, id := "sec:format", kind := .sectionHeader, title := "IMPORT FORMAT" },
+    { widgetId := idFmtJpg, id := "fmt:jpg", kind := .item, title := "JPEG Only", icon := if st.format == .jpgOnly then "check" else "photo" },
+    { widgetId := idFmtJpgRaw, id := "fmt:both", kind := .item, title := "JPEG + RAF", icon := if st.format == .jpgAndRaw then "check" else "film" },
+    { widgetId := idFmtRaw, id := "fmt:raw", kind := .item, title := "RAF Only", icon := if st.format == .rawOnly then "check" else "film" }
   ]
 
-def buildFrame (rt : Runtime.RuntimeState FujiState) :
+  let b2Title :=
+    if st.b2Remote.isEmpty then "B2 Archive · Local"
+    else s!"B2 Vault · {st.archivedCount}/{max st.totalFiles st.importedTiles.length}"
+  rows := rows.push {
+    widgetId := idBtnArchiveB2
+    id := "footer:b2"
+    kind := .footer
+    title := b2Title
+    icon := "cloud"
+    shortcut := "A"
+  }
+  return rows
+
+private def buildFujiStageTopbar (theme : LeanUI.Theme) (st : FujiState)
+    (stageW : Nat) (hovered : Option EntityId) : WidgetNode :=
+  let leadNodes : List WidgetNode :=
+    if !st.sidebarOpen then
+      [buildActionPill theme { widgetId := idBtnFocus, icon := "sidebar", variant := .quiet, hovered := hovered == some idBtnFocus }]
+    else []
+  let selCount := st.selection.count
+  let titleStr :=
+    match st.page with
+    | .photos => if st.tab == .camera then st.camera.cameraName else "Local Fuji Library"
+    | .recipes => "MakerNote Recipes"
+    | .backup => "BLE Settings Backup"
+    | .diagnostics => "Hardware Diagnostics"
+  let subStr :=
+    if selCount > 0 then s!"{selCount} selected · {st.format.label}"
+    else if st.camera.speedMbpsX10 > 0 then
+      s!"{st.camera.speedMbpsX10 / 10}.{st.camera.speedMbpsX10 % 10} MB/s · {st.camera.phase}"
+    else st.camera.phase
+
+  let filterTabs : List SegmentedTab := [
+    { widgetId := idFilterAll, id := "all", label := "All", count := some (match st.tab with | .camera => st.cameraTiles.length | .imported => st.importedTiles.length) },
+    { widgetId := idFilterRaw, id := "raw", label := "RAW", icon := "film" },
+    { widgetId := idFilterUnarch, id := "unarch", label := "Unarchived" }
+  ]
+  let activeFltId := match st.filter with | .all => "all" | .rawOnly => "raw" | .unarchivedB2 => "unarch"
+  let centerNodes : List WidgetNode :=
+    if st.page == .photos && stageW >= 740 then
+      [buildSegmentedTabs theme filterTabs activeFltId hovered]
+    else []
+
+  let linkBadge : List WidgetNode :=
+    if stageW >= 860 then
+      let linkTxt :=
+        if st.camera.link == .usb || !st.usbCameraName.isEmpty then
+          match st.camera.batteryPct with
+          | some p => s!"USB-C · {p}%"
+          | none => "USB-C · Ready"
+        else if st.camera.link == .wifi then "Wi-Fi PTP"
+        else "Idle"
+      let tint := if st.camera.link != .none || !st.usbCameraName.isEmpty then some theme.palette.success else none
+      [buildMetricBadge theme linkTxt "usb" tint]
+    else []
+
+  let primaryCta : WidgetNode :=
+    if st.camera.busy && selCount == 0 then
+      buildActionPill theme {
+        widgetId := idBtnStop
+        label := if st.previewRunning then "Stop Scan" else "Stop"
+        icon := "close"
+        variant := .danger
+        hovered := hovered == some idBtnStop }
+    else if selCount > 0 then
+      buildActionPill theme {
+        widgetId := idBtnImport
+        label := s!"Import {selCount}"
+        icon := "download"
+        variant := .primary
+        hovered := hovered == some idBtnImport }
+    else if st.tab == .camera && st.cameraTiles.isEmpty then
+      buildActionPill theme {
+        widgetId := idBtnScanUsb
+        label := "Scan Card"
+        icon := "camera"
+        variant := .primary
+        hovered := hovered == some idBtnScanUsb }
+    else
+      buildActionPill theme {
+        widgetId := idBtnImport
+        label := "Import All"
+        icon := "download"
+        variant := .primary
+        hovered := hovered == some idBtnImport }
+
+  let trailNodes : List WidgetNode :=
+    linkBadge ++
+    [ primaryCta
+    , buildActionPill theme { widgetId := idBtnRefresh, icon := "refresh", variant := .quiet, hovered := hovered == some idBtnRefresh }
+    , buildActionPill theme { widgetId := idBtnTheme, icon := if st.theme.isDark then "sun" else "moon", variant := .quiet, hovered := hovered == some idBtnTheme }
+    ]
+
+  buildStageTopbar theme stageW titleStr subStr leadNodes centerNodes trailNodes
+
+-- =============================================================================
+-- Main `buildFrame` Entry Point
+-- =============================================================================
+
+def tileThumbKey (t : PhotoTile) : String :=
+  if !t.thumbPath.isEmpty then t.thumbPath else s!"demo://fuji/{t.id}"
+
+def buildFrame (rt : Runtime.RuntimeState FujiState) (fonts : ExtraFonts)
+    (bank : TwoTierImageBank) (spinnerPhase : Nat := 0) :
     IO (Runtime.FrameView × List Runtime.ScrollRegion) := do
   let st := rt.app
   let pal := palette st.theme
   let sc := rt.wayland.scale120
   let (bw, bh) := rt.wayland.deviceBufferSize
-  let vw : Int := max 320 ((bw : Int) * (scaleDen : Int) / max 1 (sc : Int))
+  let vw : Int := max 360 ((bw : Int) * (scaleDen : Int) / max 1 (sc : Int))
   let vh : Int := max 240 ((bh : Int) * (scaleDen : Int) / max 1 (sc : Int))
   let hov := rt.hoveredEntity
+  let headFont := if fonts.serif.facePtr != 0 then fonts.serif else rt.semiboldFont
+  let kFonts := kitFontsOf rt fonts
 
-  let mut b : Builder := { sc := sc, ac := rt.atlas }
-
-  let sidebarW : Int := if st.sidebarOpen then min 296 (vw / 3) else 0
-  let primaryBtnBg := pal.fgStrong
-  let primaryBtnHov := if st.theme == .dark then 0xFFFFFFFF else 0x262626FF
-  let primaryBtnFg := pal.bg
-  let cardBorder := if st.theme == .dark then 0x262626FF else pal.border
-  let hoverBg := if st.theme == .dark then 0x242426FF else 0xE6E4DCFF
-  let activePillBg := if st.theme == .dark then 0x28282BFF else 0xE2E0D8FF
-
-  -- =========================================================================
-  -- 1. LEFT SIDEBAR (Orb Obsidian / Quiet Ink split-pane)
-  -- =========================================================================
-  if sidebarW > 0 then
-    b := pushRRect b 0 0 sidebarW vh pal.bgSidebar 0 1 0 0 cardBorder
-
-    -- Brand header
-    b := pushQuad b 16 16 10 10 (if st.daemonOnline then pal.good else pal.amber) 5
-    b ← drawText b rt.semiboldFont 15 34 26 pal.fgStrong "Fuji Bridge"
-    if sidebarW >= 285 then
-      b ← drawText b rt.monoFont 10 124 25 pal.fgSubtle "v2 · lean-ui"
-
-    -- Theme toggle button (top right of sidebar)
-    let themeLabel := if st.theme == .dark then "Light" else "Dark"
-    b ← drawButton b rt.primaryFont idBtnTheme (sidebarW - 68) 11 52 24 themeLabel
-          (hov == some idBtnTheme) pal.surface hoverBg cardBorder pal.fgMuted 11 6
-
-    -- CAMERA CARD
-    let cardX : Int := 14
-    let cardW : Int := sidebarW - 28
-    let cardY : Int := 48
-    let cardH : Int := 242
-    b := pushQuad b cardX cardY cardW cardH pal.surface 10 1 cardBorder
-
-    -- Status dot + Camera title
-    let dotCol :=
-      if st.camera.busy then pal.amber
-      else if st.camera.link != .none || !st.usbCameraName.isEmpty then pal.good
-      else pal.fgSubtle
-    b := pushQuad b (cardX + 14) (cardY + 18) 9 9 dotCol 5
-    let camTitle :=
-      if !st.usbCameraName.isEmpty then truncateStr st.usbCameraName 22
-      else if !st.bleCameraName.isEmpty then truncateStr st.bleCameraName 22
-      else st.camera.cameraName
-    b ← drawText b rt.semiboldFont 14 (cardX + 30) (cardY + 27) pal.fgStrong camTitle
-
-    let linkLabel :=
-      if !st.usbCameraName.isEmpty then "USB-C PTP · Ready"
-      else if !st.bleCameraName.isEmpty then "BLE Nearby · " ++ truncateStr st.bleCameraAddr 12
-      else if st.camera.link == .wifi then "Wi-Fi PTP · 192.168.0.1"
-      else "Plug USB-C or wake BLE"
-    b ← drawText b rt.monoFont 11 (cardX + 14) (cardY + 46) pal.fgMuted linkLabel
-
-    -- Phase / telemetry row
-    let battTxt := match st.camera.batteryPct with
-      | some pct => s!"BAT {pct}%"
-      | none => if !st.usbCameraName.isEmpty then "USB DIRECT" else "IDLE"
-    let speedTxt :=
-      if st.camera.speedMbpsX10 > 0 then
-        s!"{st.camera.speedMbpsX10 / 10}.{st.camera.speedMbpsX10 % 10} MB/s"
-      else truncateStr st.camera.phase 18
-    b ← drawText b rt.monoFont 11 (cardX + 14) (cardY + 66) pal.accent battTxt "tnum"
-    b ← drawText b rt.monoFont 11 (cardX + 112) (cardY + 66) pal.fgMuted speedTxt "tnum"
-
-    -- Progress bar when busy or completed
-    b := pushQuad b (cardX + 14) (cardY + 78) (cardW - 28) 4 pal.surfaceElevated 2
-    let pctW : Int :=
-      if st.camera.totalCount > 0 then
-        ((cardW - 28) * (min st.camera.doneCount st.camera.totalCount : Int)) / (st.camera.totalCount : Int)
-      else if st.camera.busy then (cardW - 28) / 3
-      else 0
-    if pctW > 0 then
-      b := pushQuad b (cardX + 14) (cardY + 78) pctW 4 (if st.camera.busy then pal.amber else pal.good) 2
-
-    -- Import format segmented pills (JPG | J+R | RAW)
-    b ← drawText b rt.primaryFont 10 (cardX + 14) (cardY + 100) pal.fgSubtle "FORMAT"
-    let fmtW := (cardW - 28 - 12) / 3
-    let fmtY := cardY + 108
-    b ← drawPill b rt.monoFont idFmtJpg (cardX + 14) fmtY fmtW 26 "JPG"
-          (st.format == .jpgOnly) (hov == some idFmtJpg) pal.bg activePillBg hoverBg cardBorder pal.fgMuted pal.fgStrong 11
-    b ← drawPill b rt.monoFont idFmtJpgRaw (cardX + 14 + fmtW + 6) fmtY fmtW 26 "J+R"
-          (st.format == .jpgAndRaw) (hov == some idFmtJpgRaw) pal.bg activePillBg hoverBg cardBorder pal.fgMuted pal.fgStrong 11
-    b ← drawPill b rt.monoFont idFmtRaw (cardX + 14 + 2 * (fmtW + 6)) fmtY fmtW 26 "RAW"
-          (st.format == .rawOnly) (hov == some idFmtRaw) pal.bg activePillBg hoverBg cardBorder pal.fgMuted pal.fgStrong 11
-
-    -- Primary CTA: Import Selected (even while previews stream!) / Stop / Scan Camera
-    let ctaY := cardY + 146
-    let selCount := st.selectedIds.length
-    if st.tab == .camera && selCount > 0 then
-      b ← drawButton b rt.semiboldFont idBtnImport (cardX + 14) ctaY (cardW - 28) 36
-            s!"Import Selected ({selCount})"
-            (hov == some idBtnImport) pal.accent pal.accent 0 0x0B0B0CFF 13 8
-    else if st.camera.busy then
-      b ← drawButton b rt.semiboldFont idBtnStop (cardX + 14) ctaY (cardW - 28) 36
-            (if st.previewRunning then "Stop Preview Scan" else "Stop Transfer")
-            (hov == some idBtnStop) pal.bad pal.bad 0 0xFFFFFFFF 13 8
-    else
-      b ← drawButton b rt.semiboldFont idBtnScanUsb (cardX + 14) ctaY (cardW - 28) 36 "Scan Camera Card"
-            (hov == some idBtnScanUsb) primaryBtnBg primaryBtnHov 0 primaryBtnFg 13 8
-
-    -- Secondary CTAs: Import All (or Stop when previewing with selection) + BLE Wi-Fi
-    let secY := cardY + 190
-    let halfW := (cardW - 28 - 8) / 2
-    if st.tab == .camera && selCount > 0 then
-      b ← drawButton b rt.primaryFont idBtnStop (cardX + 14) secY halfW 34
-            (if st.previewRunning then "Stop Scan" else "Clear Sel")
-            (hov == some idBtnStop) pal.surfaceElevated hoverBg cardBorder pal.fgMuted 12 8
-    else
-      b ← drawButton b rt.primaryFont idBtnImport (cardX + 14) secY halfW 34 "Import All"
-            (hov == some idBtnImport) pal.surfaceElevated hoverBg cardBorder pal.fgStrong 12 8
-    b ← drawButton b rt.primaryFont idBtnBleWifi (cardX + 14 + halfW + 8) secY halfW 34 "BLE Wi-Fi"
-          (hov == some idBtnBleWifi) pal.surfaceElevated hoverBg cardBorder pal.fgMuted 12 8
-
-    -- LIBRARY CARD
-    let libY := cardY + cardH + 14
-    let libH : Int := 134
-    b := pushQuad b cardX libY cardW libH pal.surface 10 1 cardBorder
-    b ← drawText b rt.primaryFont 10 (cardX + 14) (libY + 20) pal.fgSubtle "LOCAL LIBRARY"
-    let dirDisp := if st.photosDir.isEmpty then "~/Pictures/fuji" else truncateStr st.photosDir 28
-    b ← drawText b rt.monoFont 11 (cardX + 14) (libY + 38) pal.fg dirDisp
-    b ← drawText b rt.monoFont 12 (cardX + 14) (libY + 58) pal.fgStrong
-          s!"{st.importedTiles.length} shots · {st.totalFiles} files" "tnum"
-    let b2Status :=
-      if st.b2Remote.isEmpty then "B2 archive opt-in (local-only)"
-      else s!"B2: {st.archivedCount}/{st.totalFiles} archived"
-    b ← drawText b rt.monoFont 10 (cardX + 14) (libY + 76) (if st.archivedCount > 0 then pal.good else pal.fgMuted) b2Status
-    b ← drawButton b rt.primaryFont idBtnArchiveB2 (cardX + 14) (libY + 90) (cardW - 28) 30 "Archive to B2 (Dry-Run)"
-          (hov == some idBtnArchiveB2) pal.surfaceElevated hoverBg cardBorder pal.fgMuted 11 7
-
-    -- STATUS MESSAGE BOX
-    let msgY := libY + libH + 12
-    b ← drawText b rt.monoFont 10 (cardX + 6) (msgY + 14) pal.fgMuted (truncateStr st.statusMessage 34)
-
-    -- NAVIGATION FOOTER
-    let navH : Int := 168
-    let navY := max (msgY + 28) (vh - navH)
-    b := pushRRect b 0 navY sidebarW 1 cardBorder 1 0 0 0 cardBorder
-    let navItems : List (EntityId × AppPage × String × String) :=
-      [ (idNavPhotos, .photos, "Photos", s!"{st.importedTiles.length}")
-      , (idNavRecipes, .recipes, "Recipes", s!"{st.recipes.length}")
-      , (idNavBackup, .backup, "Settings Backup", s!"{st.backups.length}")
-      , (idNavDiagnostics, .diagnostics, "Diagnostics", "")
-      ]
-    let mut ny := navY + 12
-    for (nid, pg, lbl, badge) in navItems do
-      let isAct := st.page == pg
-      let bg := if isAct then activePillBg else if hov == some nid then hoverBg else 0
-      if bg != 0 then
-        b := pushQuad b 12 ny (sidebarW - 24) 32 bg 7
-      b := pushHit b nid 12 ny (sidebarW - 24) 32
-      b ← drawText b (if isAct then rt.semiboldFont else rt.primaryFont) 13 24 (ny + 21)
-            (if isAct then pal.fgStrong else pal.fgMuted) lbl
-      if !badge.isEmpty then
-        b ← drawText b rt.monoFont 11 (sidebarW - 48) (ny + 20) pal.fgSubtle badge "tnum"
-      ny := ny + 36
-
-  -- =========================================================================
-  -- 2. MAIN COLUMN HEADER BAR
-  -- =========================================================================
-  let mainX := sidebarW
-  let mainW := max 120 (vw - sidebarW)
-  let topH : Int := 52
-  b := pushRRect b mainX 0 mainW topH pal.bg 0 0 1 0 cardBorder
-
-  let mut scrollRegions : List Runtime.ScrollRegion := []
-
-  match st.page with
-  | .photos =>
-    -- Segmented tabs: Camera | Imported
-    let tabX := mainX + 18
-    b ← drawPill b rt.semiboldFont idTabCamera tabX 12 96 28 s!"Camera ({st.cameraTiles.length})"
-          (st.tab == .camera) (hov == some idTabCamera) pal.surface activePillBg hoverBg cardBorder pal.fgMuted pal.fgStrong 12
-    b ← drawPill b rt.semiboldFont idTabImported (tabX + 102) 12 116 28 s!"Imported ({st.importedTiles.length})"
-          (st.tab == .imported) (hov == some idTabImported) pal.surface activePillBg hoverBg cardBorder pal.fgMuted pal.fgStrong 12
-
-    -- Filter pills: All | RAW | Unarchived (only when wide enough to avoid toolbar overlap)
-    let fltX := tabX + 230
-    if mainW > 680 then
-      b ← drawPill b rt.primaryFont idFilterAll fltX 13 44 26 "All"
-            (st.filter == .all) (hov == some idFilterAll) 0 activePillBg hoverBg cardBorder pal.fgMuted pal.fgStrong 11
-      b ← drawPill b rt.primaryFont idFilterRaw (fltX + 50) 13 50 26 "RAW"
-            (st.filter == .rawOnly) (hov == some idFilterRaw) 0 activePillBg hoverBg cardBorder pal.fgMuted pal.fgStrong 11
-      b ← drawPill b rt.primaryFont idFilterUnarch (fltX + 106) 13 88 26 "Unarchived"
-            (st.filter == .unarchivedB2) (hov == some idFilterUnarch) 0 activePillBg hoverBg cardBorder pal.fgMuted pal.fgStrong 11
-
-    -- Right toolbar controls: Zoom - / + , Refresh, Cmd+K
-    let rx := mainX + mainW - 18
-    b ← drawButton b rt.monoFont idBtnPalette (rx - 64) 13 64 26 "Cmd+K"
-          (hov == some idBtnPalette) pal.surface hoverBg cardBorder pal.fgMuted 11 6
-    b ← drawButton b rt.primaryFont idBtnRefresh (rx - 134) 13 64 26 "Refresh"
-          (hov == some idBtnRefresh) pal.surface hoverBg cardBorder pal.fgMuted 11 6
-    b ← drawButton b rt.monoFont idBtnZoomIn (rx - 166) 13 26 26 "+"
-          (hov == some idBtnZoomIn) pal.surface hoverBg cardBorder pal.fgStrong 13 6
-    b ← drawButton b rt.monoFont idBtnZoomOut (rx - 196) 13 26 26 "-"
-          (hov == some idBtnZoomOut) pal.surface hoverBg cardBorder pal.fgStrong 13 6
-
-    -- =======================================================================
-    -- 3. SCROLLABLE JUSTIFIED PHOTO GRID
-    -- =======================================================================
-    let gridPad : Int := 18
-    let gridX := mainX + gridPad
-    let gridY := topH + 12
-    let gridW := max 120 (mainW - 2 * gridPad)
-    let gridH := max 100 (vh - gridY - 12)
-    let visible := activeTiles st
-
-    if visible.isEmpty then
-      let emptyTitle :=
-        if st.tab == .camera then "No camera card photos loaded yet"
-        else "No photos match this filter"
-      let emptyHint :=
-        if st.tab == .camera then "Click 'Scan Camera Card' (or press S) to browse your Fujifilm X100VI over USB-C or Wi-Fi."
-        else s!"Library folder: {st.photosDir}"
-      b ← drawText b rt.semiboldFont 16 (gridX + 24) (gridY + 60) pal.fgStrong emptyTitle
-      b ← drawText b rt.primaryFont 13 (gridX + 24) (gridY + 86) pal.fgMuted emptyHint
-    else
-      let placed := layoutJustifiedGrid visible st.rowHeightPx 10 gridW.toNat
-      let totalContentH : Nat := placed.foldl (fun acc p => max acc (p.y + p.h + 24)) 0
-      let maxScrollPx : Nat := if totalContentH > gridH.toNat then totalContentH - gridH.toNat else 0
-      let limitYSub : SubPx := maxScrollPx * subPerPx
-      let scrollPx : Int := (min st.scrollYSub limitYSub) / subPerPx
-
-      scrollRegions :=
-        [{ id := idGridScroll
-           bounds := subRect gridX gridY gridW gridH
-           limitY := limitYSub
-           offsetY := min st.scrollYSub limitYSub
-           hasScrollbar := limitYSub > 0 }]
-
-      -- Clip the gallery area
-      b := { b with prims := b.prims.push (.clipPush (devRect sc gridX gridY gridW gridH)) }
-
-      for p in placed do
-        let tx : Int := gridX + (p.x : Int)
-        let ty : Int := gridY + (p.y : Int) - scrollPx
-        let tw : Int := p.w
-        let th : Int := p.h
-        -- Cull offscreen tiles for instant 120fps scroll
-        if ty + th >= gridY - 20 && ty <= gridY + gridH + 20 then
-          let tileOpt := visible.find? (fun t => t.id == p.id)
-          let tileEnt : EntityId := idTileBase + p.id
-          let isSel := st.selectedIds.contains p.id
-          let isHov := hov == some tileEnt
-
-          -- Tile image or placeholder surface (`4px` photo corner radius)
-          match tileOpt.bind (·.texId) with
-          | some texIdx =>
-            b := { b with prims := b.prims.push (.image texIdx ⟨0, 0, 0, 0⟩ (devRect sc tx ty tw th) (pxN sc pal.photoCornerPx)) }
-          | none =>
-            b := pushQuad b tx ty tw th pal.surfaceElevated pal.photoCornerPx 1 cardBorder
-
-          -- Selection or hover crisp outline + Folio-consistent blue checkmark badge
-          if isSel then
-            b := pushQuad b tx ty tw th 0 pal.photoCornerPx 2 pal.accent
-            b := pushQuad b (tx + tw - 28) (ty + 8) 20 20 pal.accent 10 1 0xFFFFFFFF
-            b ← drawText b rt.semiboldFont 11 (tx + tw - 22) (ty + 22) 0xFFFFFFFF "✓"
-          else if isHov then
-            b := pushQuad b tx ty tw th 0 pal.photoCornerPx 1 pal.fgStrong
-
-          -- Hit target (clipped to visible viewport)
-          let hitY0 := max gridY ty
-          let hitY1 := min (gridY + gridH) (ty + th)
-          if hitY1 > hitY0 then
-            b := pushHit b tileEnt tx hitY0 tw (hitY1 - hitY0)
-
-          -- Badges & subtle bottom caption strip
-          if let some t := tileOpt then
-            let liked := isTileLiked st t
-            let badge := t.badge
-            if liked then
-              b := pushQuad b (tx + 8) (ty + 8) 22 20 0x141414CC 10
-              b ← drawText b rt.primaryFont 11 (tx + 14) (ty + 22) 0xEF7F8BFF "♥"
-            if !badge.isEmpty then
-              let badgeX := if liked then tx + 34 else tx + 8
-              b := pushQuad b badgeX (ty + 8) 34 18 0x141414CC 5
-              b ← drawText b rt.monoFont 10 (badgeX + 6) (ty + 21) pal.accent badge
-            if t.archivedB2 && !isSel then
-              b := pushQuad b (tx + tw - 30) (ty + 8) 22 18 0x141414CC 5
-              b ← drawText b rt.monoFont 10 (tx + tw - 26) (ty + 21) pal.good "B2"
-
-            -- Subtle caption pill at bottom-left on hover or when placeholder
-            if isHov || t.texId.isNone then
-              b := pushQuad b tx (ty + th - 26) tw 26 0x121313CC 0
-              let maxCapChars : Nat := max 6 ((tw.toNat - 14) / 7)
-              let rawCap := if t.recipeFilm.isEmpty then t.stem else s!"{t.stem} · {t.recipeFilm}"
-              let cap := truncateStr rawCap maxCapChars
-              b ← drawText b rt.monoFont 10 (tx + 8) (ty + th - 9) 0xF4F4F5FF cap
-
-      b := { b with prims := b.prims.push .clipPop }
-
-      -- Overlay scrollbar thumb when scrollable
-      if limitYSub > 0 then
-        let barH : Int := max 28 ((gridH * gridH) / (max 1 totalContentH : Int))
-        let barY : Int := gridY + ((gridH - barH) * scrollPx) / max 1 (maxScrollPx : Int)
-        b := pushQuad b (gridX + gridW + 6) barY 4 barH pal.fgSubtle 2
-
-  | .recipes =>
-    b ← drawText b rt.semiboldFont 15 (mainX + 20) 31 pal.fgStrong s!"Fujifilm MakerNote Recipes ({st.recipes.length})"
-    b ← drawButton b rt.primaryFont idBtnRefresh (mainX + mainW - 86) 13 68 26 "Refresh"
-          (hov == some idBtnRefresh) pal.surface hoverBg cardBorder pal.fgMuted 11 6
-    let listX := mainX + 20
-    let listY := topH + 16
-    let listW := mainW - 40
-    let listH := vh - listY - 16
-    let rowH : Int := 84
-    let totalH : Nat := st.recipes.length * (rowH.toNat + 10)
-    let maxScrollPx : Nat := if totalH > listH.toNat then totalH - listH.toNat else 0
-    let limitYSub : SubPx := maxScrollPx * subPerPx
-    let scrollPx : Int := (min st.scrollYSub limitYSub) / subPerPx
-    scrollRegions :=
-      [{ id := idGridScroll, bounds := subRect listX listY listW listH
-         limitY := limitYSub, offsetY := min st.scrollYSub limitYSub, hasScrollbar := limitYSub > 0 }]
-    b := { b with prims := b.prims.push (.clipPush (devRect sc listX listY listW listH)) }
-    if st.recipes.isEmpty then
-      b ← drawText b rt.primaryFont 13 (listX + 8) (listY + 32) pal.fgMuted "No Fujifilm MakerNote recipes indexed yet."
-    else
-      let mut ry : Int := listY - scrollPx
-      for rg in st.recipes do
-        if ry + rowH >= listY && ry <= listY + listH then
-          b := pushQuad b listX ry listW rowH pal.surface 8 1 cardBorder
-          if let some tid := rg.texId then
-            b := { b with prims := b.prims.push (.image tid ⟨0, 0, 0, 0⟩ (devRect sc (listX + 10) (ry + 10) 96 64) (pxN sc 4)) }
-          else
-            b := pushQuad b (listX + 10) (ry + 10) 96 64 pal.surfaceElevated 4
-          b ← drawText b rt.semiboldFont 14 (listX + 120) (ry + 28) pal.fgStrong rg.film
-          b ← drawText b rt.monoFont 11 (listX + listW - 110) (ry + 27) pal.accent s!"{rg.count} photos" "tnum"
-          b ← drawText b rt.monoFont 11 (listX + 120) (ry + 50) pal.fgMuted (truncateStr rg.signature 86)
-          b ← drawText b rt.monoFont 10 (listX + 120) (ry + 68) pal.fgSubtle s!"Sample: {rg.sampleStem}"
-        ry := ry + rowH + 10
-    b := { b with prims := b.prims.push .clipPop }
-
-  | .backup =>
-    b ← drawText b rt.semiboldFont 15 (mainX + 20) 31 pal.fgStrong "Camera Settings Backup (BLE)"
-    let cx := mainX + 24
-    let cy := topH + 24
-    let cw := min 680 (mainW - 48)
-    b := pushQuad b cx cy cw 132 pal.surface 10 1 cardBorder
-    b ← drawText b rt.semiboldFont 14 (cx + 18) (cy + 28) pal.fgStrong "Fujifilm BLE Settings Snapshot (~33 KB)"
-    let bleTxt :=
-      if !st.bleCameraName.isEmpty then s!"Nearby camera: {st.bleCameraName} [{st.bleCameraAddr}]"
-      else "Turn on Bluetooth on your X100VI (Connection Setting -> Bluetooth) to back up custom recipes & camera settings."
-    b ← drawText b rt.primaryFont 12 (cx + 18) (cy + 52) pal.fgMuted (truncateStr bleTxt 84)
-    b ← drawButton b rt.semiboldFont idBtnBackupRun (cx + 18) (cy + 76) 220 36 "Download Settings Backup"
-          (hov == some idBtnBackupRun) primaryBtnBg primaryBtnHov 0 primaryBtnFg 13 8
-
-    b ← drawText b rt.primaryFont 11 (cx + 4) (cy + 162) pal.fgSubtle s!"SAVED BACKUPS ({st.backups.length})"
-    let mut bkY := cy + 178
-    if st.backups.isEmpty then
-      b ← drawText b rt.monoFont 12 (cx + 4) (bkY + 16) pal.fgMuted "No backups saved yet in ~/.local/share/fuji-bridge/backups/"
-    else
-      for bk in st.backups do
-        b := pushQuad b cx bkY cw 44 pal.surface 8 1 cardBorder
-        b ← drawText b rt.monoFont 12 (cx + 16) (bkY + 27) pal.fgStrong bk.name
-        b ← drawText b rt.monoFont 11 (cx + cw - 90) (bkY + 27) pal.fgMuted (formatBytes bk.sizeBytes) "tnum"
-        bkY := bkY + 52
-
-  | .diagnostics =>
-    b ← drawText b rt.semiboldFont 15 (mainX + 20) 31 pal.fgStrong "Hardware & Protocol Diagnostics"
-    let dx := mainX + 20
-    let dy := topH + 18
-    let dw := mainW - 40
-    b ← drawButton b rt.primaryFont idBtnCompareRun dx dy 190 32 "Run VirtualBody Compare"
-          (hov == some idBtnCompareRun) pal.surface hoverBg cardBorder pal.fgStrong 12 7
-    b ← drawButton b rt.primaryFont idBtnSpeedTest (dx + 200) dy 170 32 "Run USB Speed Test"
-          (hov == some idBtnSpeedTest) pal.surface hoverBg cardBorder pal.fgStrong 12 7
-    b ← drawButton b rt.primaryFont idBtnRefresh (dx + 380) dy 100 32 "Refresh"
-          (hov == some idBtnRefresh) pal.surface hoverBg cardBorder pal.fgMuted 12 7
-
-    let termY := dy + 46
-    let termH := max 120 (vh - termY - 20)
-    b := pushQuad b dx termY dw termH pal.surface 10 1 cardBorder
-    b := { b with prims := b.prims.push (.clipPush (devRect sc dx termY dw termH)) }
-    let mut ly := termY + 24
-    for line in st.diagLines do
-      if ly < termY + termH - 8 then
-        let col :=
-          if line.startsWith "OK" || line.startsWith "USB" then pal.good
-          else if line.startsWith "ERR" || line.startsWith "FAIL" then pal.bad
-          else pal.fg
-        b ← drawText b rt.monoFont 12 (dx + 16) ly col (truncateStr line 110)
-      ly := ly + 20
-    b := { b with prims := b.prims.push .clipPop }
-
-  -- =========================================================================
-  -- 4. FULL-SCREEN PHOTO LIGHTBOX VIEWER + RECIPE/EXIF INSPECTOR OVERLAY
-  -- =========================================================================
+  -- ===========================================================================
+  -- A. FULLSCREEN `#0B0B0C` DARKROOM LIGHTBOX + MAKERNOTE RECIPE INSPECTOR
+  -- ===========================================================================
   if let some vid := st.viewerTileId then
+    let mut b : Builder := { sc := sc, ac := rt.atlas }
     let tiles := activeTiles st
     let curTile := tiles.find? (fun t => t.id == vid)
-    -- Backdrop
-    b := pushQuad b 0 0 vw vh 0x0A0A0BF0 0
+    let drBg := pal.darkroom
     let inspW : Int := if st.inspectorOpen then min 330 (vw / 3) else 0
     let stageW := max 200 (vw - inspW)
 
-    -- Viewer top bar
-    b := pushRRect b 0 0 stageW 50 0x121313E6 0 0 1 0 0x262626FF
-    let curLiked := match curTile with
-      | some t => isTileLiked st t
-      | none => false
+    b := pushRRect b 0 0 stageW 44 0x121313E6 0 0 1 0 0x262626FF
+    let curLiked := curTile.map (isTileLiked st) |>.getD false
     let vTitle := match curTile with
       | some t => s!"{t.stem}  ·  {if t.hasRaw && t.hasJpeg then "JPEG + RAF" else if t.hasRaw then "RAF" else "JPEG"}"
       | none => "Photo Viewer"
-    b ← drawText b rt.semiboldFont 14 20 31 0xF4F4F5FF vTitle
-    b ← drawButton b rt.primaryFont idViewerLike (stageW - 346) 11 86 28
-          (if curLiked then "★ Folio" else "☆ Like (F)")
+    b ← drawText b headFont 16 20 28 0xF4F4F5FF vTitle
+    b ← drawButton b rt.primaryFont idViewerLike (stageW - 346) 8 88 28
+          (if curLiked then "★ Folio" else "☆ Star (F)")
           (hov == some idViewerLike)
           (if curLiked then 0x2A2312FF else 0x1E1E20FF)
           (if curLiked then 0x3A3018FF else 0x2C2C2EFF)
           (if curLiked then 0xD9B23AFF else 0x333336FF)
           (if curLiked then 0xD9B23AFF else 0xF4F4F5FF) 11 6
-    b ← drawButton b rt.monoFont idViewerPrev (stageW - 252) 11 42 28 "<-"
+    b ← drawButton b rt.monoFont idViewerPrev (stageW - 250) 8 42 28 "←"
           (hov == some idViewerPrev) 0x1E1E20FF 0x2C2C2EFF 0x333336FF 0xF4F4F5FF 12 6
-    b ← drawButton b rt.monoFont idViewerNext (stageW - 204) 11 42 28 "->"
+    b ← drawButton b rt.monoFont idViewerNext (stageW - 202) 8 42 28 "→"
           (hov == some idViewerNext) 0x1E1E20FF 0x2C2C2EFF 0x333336FF 0xF4F4F5FF 12 6
-    b ← drawButton b rt.primaryFont idViewerInspector (stageW - 154) 11 82 28 (if st.inspectorOpen then "Hide Info" else "Info (I)")
+    b ← drawButton b rt.primaryFont idViewerInspector (stageW - 152) 8 80 28 (if st.inspectorOpen then "Hide Info" else "Info (I)")
           (hov == some idViewerInspector) 0x1E1E20FF 0x2C2C2EFF 0x333336FF 0xF4F4F5FF 11 6
-    b ← drawButton b rt.primaryFont idViewerClose (stageW - 66) 11 54 28 "Esc"
+    b ← drawButton b rt.primaryFont idViewerClose (stageW - 66) 8 52 28 "Esc"
           (hov == some idViewerClose) 0x2A1A13FF 0x3C2218FF 0xE05D5DFF 0xF4F4F5FF 11 6
 
-    -- Compute aspect-correct centered image box
-    let padV : Int := 28
+    let padV : Int := 26
     let availW := max 100 (stageW - 2 * padV)
-    let availH := max 100 (vh - 50 - 2 * padV)
-    let texToUse := st.viewerTexId.orElse (fun _ => curTile.bind (·.texId))
+    let availH := max 100 (vh - 44 - 2 * padV)
+    let slot0Img? := rt.vulkan.images[0]?
     let (imgNatW, imgNatH) : Nat × Nat :=
-      match texToUse.bind (fun idx => b.ac.images[idx]?) with
-      | some im => (max 1 im.width, max 1 im.height)
-      | none => match curTile with
-        | some t => (max 1 t.widthPx, max 1 t.heightPx)
-        | none => (3, 2)
+      match slot0Img? with
+      | some im => if im.width > 1 && im.height > 1 then (im.width, im.height) else (curTile.map (fun t => (max 1 t.widthPx, max 1 t.heightPx)) |>.getD (3, 2))
+      | none => curTile.map (fun t => (max 1 t.widthPx, max 1 t.heightPx)) |>.getD (3, 2)
     let fitByW_H : Int := (availW * (imgNatH : Int)) / (imgNatW : Int)
     let (drawW, drawH) :=
       if fitByW_H <= availH then (availW, max 40 fitByW_H)
       else (max 40 ((availH * (imgNatW : Int)) / (imgNatH : Int)), availH)
     let imgX := (stageW - drawW) / 2
-    let imgY := 50 + padV + (availH - drawH) / 2
-    match texToUse with
-    | some tid =>
-      b := { b with prims := b.prims.push (.image tid ⟨0, 0, 0, 0⟩ (devRect sc imgX imgY drawW drawH) (pxN sc 4)) }
+    let imgY := 44 + padV + (availH - drawH) / 2
+    match slot0Img? with
+    | some im =>
+      if im.hasPixels then
+        b := { b with prims := b.prims.push (.image 0 ⟨0, 0, im.width, im.height⟩ (devRect sc imgX imgY drawW drawH) (pxN sc 4) (im.generation + 0x100000)) }
+        b := pushQuad b imgX imgY drawW drawH 0 4 1 0xFFFFFF18
+      else
+        b := pushQuad b imgX imgY drawW drawH 0x1A1918FF 4 1 0x262626FF
+        b ← drawCenteredText b rt.monoFont 12 imgX imgY drawW drawH 0x8E8E93FF "Loading full-resolution preview…"
     | none =>
       b := pushQuad b imgX imgY drawW drawH 0x1A1918FF 4 1 0x262626FF
-      b ← drawText b rt.monoFont 13 (imgX + 20) (imgY + drawH / 2) 0x8E8E93FF "Loading full-resolution preview..."
+      b ← drawCenteredText b rt.monoFont 12 imgX imgY drawW drawH 0x8E8E93FF "Loading full-resolution preview…"
 
-    -- Right-side Recipe & EXIF Inspector
     if inspW > 0 then
       let ix := stageW
       b := pushRRect b ix 0 inspW vh 0x161618FF 0 0 0 1 0x262626FF
@@ -595,8 +451,8 @@ def buildFrame (rt : Runtime.RuntimeState FujiState) :
       let mut ry : Int := 52
       if st.viewerRecipeRows.isEmpty then
         let fallbackFilm := curTile.map (·.recipeFilm) |>.getD ""
-        b ← drawText b rt.monoFont 12 (ix + 18) ry 0xF4F4F5FF
-              (if fallbackFilm.isEmpty then "Loading MakerNote..." else fallbackFilm)
+        b ← drawText b headFont 16 (ix + 18) ry 0xF4F4F5FF
+              (if fallbackFilm.isEmpty then "MakerNote Pending…" else fallbackFilm)
         ry := ry + 26
       else
         for (k, v) in st.viewerRecipeRows do
@@ -613,7 +469,7 @@ def buildFrame (rt : Runtime.RuntimeState FujiState) :
         if let some t := curTile then
           b ← drawText b rt.monoFont 11 (ix + 18) ry 0xD8D8D7FF s!"File: {t.stem}"
           ry := ry + 22
-          b ← drawText b rt.monoFont 11 (ix + 18) ry 0xD8D8D7FF s!"Size: {formatBytes t.sizeBytes}"
+          b ← drawText b rt.monoFont 11 (ix + 18) ry 0xD8D8D7FF s!"Size: {formatBytes t.sizeBytes}" "tnum"
       else
         for (k, v) in st.viewerExifRows do
           if ry < vh - 20 then
@@ -621,34 +477,270 @@ def buildFrame (rt : Runtime.RuntimeState FujiState) :
             b ← drawText b rt.monoFont 11 (ix + 132) ry 0xD8D8D7FF (truncateStr v 24)
             ry := ry + 22
 
-  -- =========================================================================
-  -- 5. CMD+K COMMAND PALETTE OVERLAY
-  -- =========================================================================
-  if st.paletteOpen then
-    b := pushQuad b 0 0 vw vh 0x00000088 0
-    b := pushHit b idPaletteBackdrop 0 0 vw vh
-    let pw : Int := min 520 (vw - 64)
-    let ph : Int := min 460 (vh - 80)
-    let px0 := (vw - pw) / 2
-    let py0 := max 48 ((vh - ph) / 3)
-    b := pushQuad b px0 py0 pw ph pal.surface 12 1 cardBorder
-    b ← drawText b rt.semiboldFont 13 (px0 + 18) (py0 + 28) pal.fgStrong "Command Palette"
-    b ← drawText b rt.monoFont 11 (px0 + pw - 68) (py0 + 28) pal.fgSubtle "Esc"
-    b := pushQuad b px0 (py0 + 42) pw 1 cardBorder
-    let mut ay := py0 + 50
-    let mut idx := 0
-    for (label, shortcut) in paletteActions do
-      if ay + 30 < py0 + ph then
-        let aid := idPaletteActionBase + idx
-        let isHov := hov == some aid
-        if isHov then
-          b := pushQuad b (px0 + 10) ay (pw - 20) 30 hoverBg 6
-        b := pushHit b aid (px0 + 10) ay (pw - 20) 30
-        b ← drawText b rt.primaryFont 13 (px0 + 20) (ay + 20) pal.fgStrong label
-        b ← drawText b rt.monoFont 11 (px0 + pw - 74) (ay + 20) pal.fgSubtle shortcut
-        ay := ay + 32
-      idx := idx + 1
+    return ((b.ac, drBg, b.prims, b.hits.toList, b.focus.toList), [])
 
-  return ((b.ac, pal.bg, b.prims, b.hits.toList, b.focus.toList), scrollRegions)
+  -- ===========================================================================
+  -- B. OPERATIONAL SHELL (`LeanUI.Kit.AppShell` + `SidebarTree` + `Toolbar`)
+  -- ===========================================================================
+  let theme := kitTheme st.theme (frosted := true)
+  let shellLayout : ShellLayoutState := { st.shellLayout with sidebarVisible := st.sidebarOpen }
+  let sbW : Int := shellLayout.effectiveSidebarWidthPx
+  let mainX : Int := sbW
+  let mainW : Int := max 240 (vw - sbW)
+  let topH : Int := topbarHeightPx -- exact 35px aligned topbar!
+
+  let mut b : Builder := { sc := sc, ac := rt.atlas }
+  let mut scrollRegions : List Runtime.ScrollRegion := []
+  let hoverBg : Color := if st.theme.isDark then 0x242426FF else 0xECEAE3FF
+  let primaryBtnBg : Color := pal.fgStrong
+  let primaryBtnHov : Color := if st.theme.isDark then 0xFFFFFFFF else 0x262626FF
+  let primaryBtnFg : Color := pal.bg
+
+  match st.page with
+  | .photos =>
+    let gridPad : Int := 18
+    let gridX := mainX + gridPad
+    let gridY := topH + 14
+    let gridW := max 160 (mainW - 2 * gridPad)
+    let visible := activeTiles st
+
+    if visible.isEmpty then
+      let emptyTitle :=
+        if st.tab == .camera then "No camera card photos loaded yet"
+        else "No photos match this filter"
+      let emptyHint :=
+        if st.tab == .camera then "Click 'Scan Card' (or press S) to browse your Fujifilm X100VI / X-T5 over USB-C or BLE → Wi-Fi."
+        else s!"Library folder: {if st.photosDir.isEmpty then "~/Pictures/fuji" else st.photosDir}"
+      b ← drawText b headFont 22 (gridX + 12) (gridY + 48) pal.fgStrong emptyTitle
+      b ← drawText b rt.primaryFont 13 (gridX + 12) (gridY + 76) pal.fgMuted emptyHint
+    else
+      -- Editorial heading (`Michelangelus` serif + tabular `Lilex` shot & selection summary)
+      let hdrLabel :=
+        if st.tab == .camera then s!"{st.camera.cameraName} · SD Card"
+        else "Imported Fujifilm Roll"
+      let (bHdr, advW) ← drawTextAdv b headFont 20 gridX (gridY + 22) pal.fgStrong hdrLabel
+      b := bHdr
+      let hdrSub :=
+        if st.selection.count > 0 then s!"{st.selection.count} of {visible.length} selected"
+        else s!"{visible.length} frames"
+      b ← drawText b rt.monoFont 11 (gridX + advW + 12) (gridY + 21) pal.fgSubtle hdrSub "tnum"
+
+      let tilesTopY := gridY + 36
+      let tilesViewH := max 100 (vh - tilesTopY - 12)
+      let placed := layoutJustifiedGrid visible st.rowHeightPx 10 gridW.toNat
+      let totalContentH : Nat := placed.foldl (fun acc p => max acc (p.y + p.h + 24)) 0
+      let maxScrollPx : Nat := if totalContentH > tilesViewH.toNat then totalContentH - tilesViewH.toNat else 0
+      let limitYSub : SubPx := maxScrollPx * subPerPx
+      let scrollPx : Int := (min st.scrollYSub limitYSub) / subPerPx
+
+      scrollRegions :=
+        [{ id := idGridScroll
+           bounds := subRect gridX tilesTopY gridW tilesViewH
+           limitY := limitYSub
+           offsetY := min st.scrollYSub limitYSub
+           hasScrollbar := limitYSub > 0 }]
+
+      b := { b with prims := b.prims.push (.clipPush (devRect sc gridX tilesTopY gridW tilesViewH)) }
+      let multiActive := !st.selection.selected.isEmpty
+
+      for p in placed do
+        let tx : Int := gridX + (p.x : Int)
+        let ty : Int := tilesTopY + (p.y : Int) - scrollPx
+        let tw : Int := p.w
+        let th : Int := p.h
+        if ty + th >= tilesTopY - 20 && ty <= tilesTopY + tilesViewH + 20 then
+          let tileOpt := visible.find? (fun t => t.id == p.id)
+          let tileEnt : EntityId := idTileBase + p.id
+          let isSel := st.selection.isSelected p.id
+          let isHov := hov == some tileEnt
+          let dstDev := devRect sc tx ty tw th
+          let radDev := pxN sc pal.photoCornerPx
+          let key := tileOpt.map tileThumbKey |>.getD s!"demo://fuji/{p.id}"
+
+          match bank.thumbs.peekSheetCrop? key dstDev.w.toNat dstDev.h.toNat with
+          | some (sheetCrop, sheetGen) =>
+            b := { b with prims := b.prims.push (.image 0 sheetCrop dstDev radDev sheetGen) }
+          | none =>
+            b := pushQuad b tx ty tw th pal.surfaceElevated pal.photoCornerPx 1 pal.border
+
+          -- Subtle bottom gradient vignette so film recipe & stem metadata read crisply
+          if th >= 72 then
+            let stripDev := devRect sc tx (ty + th - 28) tw 28
+            b := { b with prims := b.prims.push (.linear stripDev 0x00000000 0x000000A8 180 radDev) }
+
+          -- Multi-selection 2px accent ring + top-left check badge
+          if isSel then
+            b := pushQuad b tx ty tw th 0 pal.photoCornerPx 2 pal.accent
+            b := pushQuad b (tx + 8) (ty + 8) 20 20 pal.accent 10 2 0xFFFFFFFF
+            b := drawKitIconInBox b "check" (tx + 8) (ty + 8) 20 20 12 0xFFFFFFFF 18
+          else if isHov || multiActive then
+            if isHov then
+              b := pushQuad b tx ty tw th 0 pal.photoCornerPx 1 0xFFFFFF99
+            b := pushQuad b (tx + 8) (ty + 8) 20 20 0x0B0B0C68 10 1 0xFFFFFFB8
+
+          let hitY0 := max tilesTopY ty
+          let hitY1 := min (tilesTopY + tilesViewH) (ty + th)
+          if hitY1 > hitY0 then
+            b := pushHit b tileEnt tx hitY0 tw (hitY1 - hitY0)
+
+          if let some t := tileOpt then
+            let liked := isTileLiked st t
+            let badge := t.badge
+            if liked then
+              let hx := if isSel || isHov || multiActive then tx + 32 else tx + 8
+              b := pushQuad b hx (ty + 8) 20 20 0x101013C4 10 1 0xFFFFFF24
+              b := drawKitIconInBox b "heart" hx (ty + 8) 20 20 12 0xEF7F8BFF 18
+            if !badge.isEmpty then
+              let bx := tx + tw - 42
+              b := pushQuad b bx (ty + 8) 34 18 0x0B0B0CD0 5
+              b ← drawCenteredText b rt.monoFont 9 bx (ty + 8) 34 18 pal.accent badge
+            if t.archivedB2 then
+              let gx := if !badge.isEmpty then tx + tw - 56 else tx + tw - 18
+              b := pushQuad b gx (ty + 12) 10 10 0x0B0B0CCC 5
+              b := pushQuad b (gx + 2) (ty + 14) 6 6 pal.good 3
+            let maxCapChars : Nat := max 8 ((tw.toNat - 16) / 7)
+            let rawCap := if t.recipeFilm.isEmpty then t.stem else s!"{t.stem} · {t.recipeFilm}"
+            b ← drawText b rt.monoFont 10 (tx + 10) (ty + th - 9) 0xF4F4F5FF (truncateStr rawCap maxCapChars)
+
+      b := { b with prims := b.prims.push .clipPop }
+
+      if limitYSub > 0 then
+        let barH : Int := max 28 ((tilesViewH * tilesViewH) / (max 1 totalContentH : Int))
+        let barY : Int := tilesTopY + ((tilesViewH - barH) * scrollPx) / max 1 (maxScrollPx : Int)
+        b := pushQuad b (gridX + gridW + 6) barY 4 barH pal.fgSubtle 2
+
+  | .recipes =>
+    let listX := mainX + 20
+    let listY := topH + 18
+    let listW := mainW - 40
+    let listH := max 120 (vh - listY - 16)
+    b ← drawText b headFont 22 listX (listY + 20) pal.fgStrong s!"Fujifilm MakerNote Recipes ({st.recipes.length})"
+    let cardsY := listY + 36
+    let cardsH := max 80 (listH - 36)
+    let rowH : Int := 84
+    let totalH : Nat := st.recipes.length * (rowH.toNat + 10)
+    let maxScrollPx : Nat := if totalH > cardsH.toNat then totalH - cardsH.toNat else 0
+    let limitYSub : SubPx := maxScrollPx * subPerPx
+    let scrollPx : Int := (min st.scrollYSub limitYSub) / subPerPx
+    scrollRegions :=
+      [{ id := idGridScroll, bounds := subRect listX cardsY listW cardsH
+         limitY := limitYSub, offsetY := min st.scrollYSub limitYSub, hasScrollbar := limitYSub > 0 }]
+    b := { b with prims := b.prims.push (.clipPush (devRect sc listX cardsY listW cardsH)) }
+    if st.recipes.isEmpty then
+      b ← drawText b rt.primaryFont 13 (listX + 4) (cardsY + 28) pal.fgMuted "No Fujifilm MakerNote recipes indexed yet."
+    else
+      let mut ry : Int := cardsY - scrollPx
+      for rg in st.recipes do
+        if ry + rowH >= cardsY && ry <= cardsY + cardsH then
+          b := pushQuad b listX ry listW rowH pal.surface 8 1 pal.border
+          let rKey := if !rg.thumbPath.isEmpty then rg.thumbPath else s!"recipe://{rg.film}"
+          match bank.thumbs.peekSheetCrop? rKey 96 64 with
+          | some (crop, gen) =>
+            b := { b with prims := b.prims.push (.image 0 crop (devRect sc (listX + 10) (ry + 10) 96 64) (pxN sc 4) gen) }
+          | none =>
+            b := pushQuad b (listX + 10) (ry + 10) 96 64 pal.surfaceElevated 4
+          b ← drawText b headFont 17 (listX + 120) (ry + 28) pal.fgStrong rg.film
+          b ← drawText b rt.monoFont 11 (listX + listW - 110) (ry + 27) pal.accent s!"{rg.count} photos" "tnum"
+          b ← drawText b rt.monoFont 11 (listX + 120) (ry + 50) pal.fgMuted (truncateStr rg.signature 86)
+          b ← drawText b rt.monoFont 10 (listX + 120) (ry + 68) pal.fgSubtle s!"Sample: {rg.sampleStem}"
+        ry := ry + rowH + 10
+    b := { b with prims := b.prims.push .clipPop }
+
+  | .backup =>
+    let cx := mainX + 24
+    let cy := topH + 22
+    let cw := min 680 (mainW - 48)
+    b ← drawText b headFont 22 cx (cy + 20) pal.fgStrong "Camera Settings Backup (BLE)"
+    let cardY := cy + 36
+    b := pushQuad b cx cardY cw 132 pal.surface 10 1 pal.border
+    b ← drawText b rt.semiboldFont 14 (cx + 18) (cardY + 28) pal.fgStrong "Fujifilm BLE Settings Snapshot (~33 KB)"
+    let bleTxt :=
+      if !st.bleCameraName.isEmpty then s!"Nearby camera: {st.bleCameraName} [{st.bleCameraAddr}]"
+      else "Turn on Bluetooth on your X100VI / X-T5 to back up custom recipes & Q-menu settings."
+    b ← drawText b rt.primaryFont 12 (cx + 18) (cardY + 52) pal.fgMuted (truncateStr bleTxt 84)
+    b ← drawButton b rt.semiboldFont idBtnBackupRun (cx + 18) (cardY + 76) 220 36 "Download Settings Backup"
+          (hov == some idBtnBackupRun) primaryBtnBg primaryBtnHov 0 primaryBtnFg 13 8
+
+    b ← drawText b rt.primaryFont 11 (cx + 4) (cardY + 162) pal.fgSubtle s!"SAVED BACKUPS ({st.backups.length})"
+    let mut bkY := cardY + 178
+    if st.backups.isEmpty then
+      b ← drawText b rt.monoFont 12 (cx + 4) (bkY + 16) pal.fgMuted "No backups saved yet in ~/.local/share/fuji-bridge/backups/"
+    else
+      for bk in st.backups do
+        b := pushQuad b cx bkY cw 44 pal.surface 8 1 pal.border
+        b ← drawText b rt.monoFont 12 (cx + 16) (bkY + 27) pal.fgStrong bk.name
+        b ← drawText b rt.monoFont 11 (cx + cw - 90) (bkY + 27) pal.fgMuted (formatBytes bk.sizeBytes) "tnum"
+        bkY := bkY + 52
+
+  | .diagnostics =>
+    let dx := mainX + 20
+    let dy := topH + 20
+    let dw := mainW - 40
+    b ← drawText b headFont 22 dx (dy + 20) pal.fgStrong "Hardware & Protocol Diagnostics"
+    let btnY := dy + 36
+    b ← drawButton b rt.primaryFont idBtnCompareRun dx btnY 196 32 "Run VirtualBody Compare"
+          (hov == some idBtnCompareRun) pal.surface hoverBg pal.border pal.fgStrong 12 7
+    b ← drawButton b rt.primaryFont idBtnSpeedTest (dx + 206) btnY 174 32 "Run USB Speed Test"
+          (hov == some idBtnSpeedTest) pal.surface hoverBg pal.border pal.fgStrong 12 7
+    b ← drawButton b rt.primaryFont idBtnRefresh (dx + 390) btnY 100 32 "Refresh"
+          (hov == some idBtnRefresh) pal.surface hoverBg pal.border pal.fgMuted 12 7
+    let termY := btnY + 46
+    let termH := max 120 (vh - termY - 20)
+    b := pushQuad b dx termY dw termH pal.surface 10 1 pal.border
+    b := { b with prims := b.prims.push (.clipPush (devRect sc dx termY dw termH)) }
+    let mut ly := termY + 24
+    for line in st.diagLines do
+      if ly < termY + termH - 8 then
+        let col :=
+          if line.startsWith "OK" || line.startsWith "USB" then pal.good
+          else if line.startsWith "ERR" || line.startsWith "FAIL" then pal.bad
+          else pal.fg
+        b ← drawText b rt.monoFont 12 (dx + 16) ly col (truncateStr line 110)
+      ly := ly + 20
+    b := { b with prims := b.prims.push .clipPop }
+
+  let sbSel := ({} : SelectionState String).plainClick (activeSidebarId st)
+  let stageTopbar := buildFujiStageTopbar theme st mainW.toNat hov
+  let stageRoot :=
+    WidgetNode.box
+      (BoxStyle.col 0 |>.withFixedSize (pxToSub mainW.toNat) (pxToSub vh.toNat))
+      [stageTopbar]
+  let topbarCfg : SidebarTopbarConfig := {
+    showToggle := true
+    showBackForward := false
+    showSearch := true
+    showNew := false
+  }
+  let shellSpec : AppShellFrameSpec := {
+    theme := theme
+    layout := shellLayout
+    topbar := topbarCfg
+    sidebarRows := buildFujiSidebarRows st
+    sidebarSelection := sbSel
+    hoveredHitId := hov
+    spinnerPhase := spinnerPhase
+    stageWidget := some stageRoot
+    stageCustomPrims := b.prims
+    stageCustomHitsSub := b.hits.toList
+    contextMenu := st.kitContextMenu
+    palette := st.kitPalette
+    paletteItems := buildPaletteCatalog st
+    focus := rt.focus
+  }
+
+  let (acFinal, clearCol, shellPrims, shellHits, shellFocus) ←
+    composeAppShellScene (toTreeShaper kFonts) b.ac bw bh sc shellSpec
+
+  let finalPrims : Scene :=
+    if rt.wayland.headless && shellLayout.sidebarVisible then
+      let sbDevW := shellLayout.effectiveSidebarWidthDev sc
+      let c0 : Color := if st.theme.isDark then 0x1E2430FF else 0xEAE6DCFF
+      let c1 : Color := if st.theme.isDark then 0x151820FF else 0xDFDBD0FF
+      #[.linear ⟨0, 0, (sbDevW : Int), (bh : Int)⟩ c0 c1 135 0] ++ shellPrims
+    else
+      shellPrims
+  let finalClear : Color := if rt.wayland.headless then pal.bg else clearCol
+
+  return ((acFinal, finalClear, finalPrims, shellHits, shellFocus ++ b.focus.toList), scrollRegions)
 
 end FujiDesktop.Ui

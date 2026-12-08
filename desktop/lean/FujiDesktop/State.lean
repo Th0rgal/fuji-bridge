@@ -1,6 +1,10 @@
 import FujiDesktop.Theme
+import LeanUI.Kit.Selection
+import LeanUI.Kit.AppShell
+import LeanUI.Kit.ContextMenu
+import LeanUI.Kit.CommandPalette
 /-!
-# FujiDesktop.State — Pure Lean 4 application state & event reducer (`0` FFI)
+# FujiDesktop.State — Pure Lean 4 application state & `LeanUI.Kit.SelectionState` reducer (`0` FFI)
 -/
 namespace FujiDesktop
 
@@ -21,6 +25,11 @@ inductive ImportFormat where
   | jpgAndRaw
   | rawOnly
   deriving DecidableEq, Repr, Inhabited
+
+def ImportFormat.label : ImportFormat → String
+  | .jpgOnly => "JPEG"
+  | .jpgAndRaw => "JPEG + RAF"
+  | .rawOnly => "RAF Only"
 
 inductive LibraryFilter where
   | all
@@ -98,6 +107,11 @@ structure FujiState where
   format : ImportFormat := .jpgAndRaw
   filter : LibraryFilter := .all
   sidebarOpen : Bool := true
+  shellLayout : LeanUI.Kit.AppShell.ShellLayoutState := {}
+  selection : LeanUI.Kit.SelectionState Nat := {}
+  kitContextMenu : Option LeanUI.Kit.ContextMenu.ContextMenuState := none
+  kitPalette : LeanUI.Kit.CommandPalette.PaletteState :=
+    { placeholder := "Search camera commands, Fujifilm recipes, or shots…" }
   paletteOpen : Bool := false
   paletteQuery : String := ""
   viewerTileId : Option Nat := none
@@ -111,7 +125,6 @@ structure FujiState where
   modsHeld : UInt32 := 0
   previewRunning : Bool := false
   likedStems : List String := []
-  -- Live daemon & hardware telemetry
   daemonOnline : Bool := false
   photosDir : String := ""
   b2Remote : String := ""
@@ -120,15 +133,16 @@ structure FujiState where
   usbCameraName : String := ""
   bleCameraName : String := ""
   bleCameraAddr : String := ""
-  statusMessage : String := "Starting Fuji Bridge..."
+  statusMessage : String := "Starting Fuji Bridge…"
   recipes : List RecipeGroup := []
   backups : List BackupEntry := []
   diagLines : List String := []
   scrollYSub : Nat := 0
   viewerTexId : Option Nat := none
+  viewerTexKey : String := ""
   viewerRecipeRows : List (String × String) := []
   viewerExifRows : List (String × String) := []
-  deriving DecidableEq, Repr, Inhabited
+  deriving Repr, Inhabited
 
 def minRowHeightPx : Nat := 80
 def maxRowHeightPx : Nat := 420
@@ -138,18 +152,9 @@ def maxRowHeightPx : Nat := 420
   else if h > maxRowHeightPx then maxRowHeightPx
   else h
 
-def toggleId (ids : List Nat) (target : Nat) : List Nat :=
-  if ids.contains target then
-    ids.filter (· != target)
-  else
-    target :: ids
-
 def toggleStem (stems : List String) (stem : String) : List String :=
   let key := stem.toUpper
-  if stems.contains key then
-    stems.filter (· != key)
-  else
-    key :: stems
+  if stems.contains key then stems.filter (· != key) else key :: stems
 
 def isTileLiked (s : FujiState) (t : PhotoTile) : Bool :=
   t.liked || s.likedStems.contains t.stem.toUpper
@@ -175,8 +180,10 @@ inductive UiEvent where
   | toggleSidebar
   | openPalette
   | setPaletteQuery (q : String)
+  | plainSelect (id : Nat)
   | toggleSelect (id : Nat)
   | rangeSelect (targetId : Nat)
+  | contextSelect (id : Nat)
   | selectAllActive
   | clearSelection
   | toggleLike (stem : String)
@@ -187,38 +194,41 @@ inductive UiEvent where
   | escape
   deriving DecidableEq, Repr
 
+def syncSelectionFields (s : FujiState) (sel : LeanUI.Kit.SelectionState Nat) : FujiState :=
+  { s with
+    selection := sel
+    selectedIds := sel.selected
+    lastSelectedId := sel.anchor.orElse (fun _ => sel.primary) }
+
 def reduce (s : FujiState) (ev : UiEvent) : FujiState :=
   match ev with
-  | .switchPage p => { s with page := p, paletteOpen := false, scrollYSub := 0 }
-  | .switchTab t => { s with tab := t, selectedIds := [], scrollYSub := 0 }
+  | .switchPage p =>
+    { s with page := p, paletteOpen := false, kitPalette := s.kitPalette.close, kitContextMenu := none, scrollYSub := 0 }
+  | .switchTab t =>
+    syncSelectionFields { s with tab := t, kitContextMenu := none, scrollYSub := 0 } {}
   | .setFormat f => { s with format := f }
   | .setFilter f => { s with filter := f, scrollYSub := 0 }
   | .toggleTheme =>
-    { s with theme := match s.theme with | .dark => .light | .light => .dark }
+    { s with theme := s.theme.toggle }
   | .toggleSidebar => { s with sidebarOpen := !s.sidebarOpen }
-  | .openPalette => { s with paletteOpen := true, paletteQuery := "" }
-  | .setPaletteQuery q => { s with paletteQuery := q }
+  | .openPalette =>
+    { s with paletteOpen := true, paletteQuery := "", kitPalette := s.kitPalette.openFresh }
+  | .setPaletteQuery q =>
+    { s with paletteQuery := q, kitPalette := { s.kitPalette with query := q, selectedIdx := 0 } }
+  | .plainSelect id =>
+    syncSelectionFields s (s.selection.plainClick id)
   | .toggleSelect id =>
-    { s with selectedIds := toggleId s.selectedIds id, lastSelectedId := some id }
+    syncSelectionFields s (s.selection.toggleClick id)
   | .rangeSelect targetId =>
-    let tiles := activeTiles s
-    let rec idxOfRange (xs : List PhotoTile) (i : Nat) (k : Nat) : Option Nat :=
-      match xs with
-      | [] => none
-      | x :: rest => if x.id == k then some i else idxOfRange rest (i + 1) k
-    match s.lastSelectedId.bind (idxOfRange tiles 0), idxOfRange tiles 0 targetId with
-    | some a, some b =>
-      let lo := min a b
-      let hi := max a b
-      let slice := (tiles.drop lo).take (hi - lo + 1)
-      let merged := slice.foldl (fun acc t => if acc.contains t.id then acc else t.id :: acc) s.selectedIds
-      { s with selectedIds := merged, lastSelectedId := some targetId }
-    | _, _ =>
-      { s with selectedIds := toggleId s.selectedIds targetId, lastSelectedId := some targetId }
+    let order := (activeTiles s).map (·.id)
+    syncSelectionFields s (s.selection.shiftClick order targetId)
+  | .contextSelect id =>
+    syncSelectionFields s (s.selection.contextClick id)
   | .selectAllActive =>
     let ids := (activeTiles s).map (·.id)
-    { s with selectedIds := ids, lastSelectedId := ids.head? }
-  | .clearSelection => { s with selectedIds := [], lastSelectedId := none }
+    syncSelectionFields s { selected := ids, primary := ids.head?, anchor := ids.head? }
+  | .clearSelection =>
+    syncSelectionFields s {}
   | .toggleLike stem =>
     let key := stem.toUpper
     let nextStems := toggleStem s.likedStems key
@@ -229,7 +239,8 @@ def reduce (s : FujiState) (ev : UiEvent) : FujiState :=
       likedStems := nextStems
       importedTiles := upd s.importedTiles
       cameraTiles := upd s.cameraTiles }
-  | .openViewer id => { s with viewerTileId := some id, paletteOpen := false, viewerTexId := none }
+  | .openViewer id =>
+    { s with viewerTileId := some id, paletteOpen := false, kitPalette := s.kitPalette.close, kitContextMenu := none, viewerTexId := none, viewerTexKey := "" }
   | .stepViewer delta =>
     match s.viewerTileId with
     | none => s
@@ -251,7 +262,7 @@ def reduce (s : FujiState) (ev : UiEvent) : FujiState :=
             else
               (idx + 1) % n
           match tiles[nextIdx]? with
-          | some next => { s with viewerTileId := some next.id, viewerTexId := none }
+          | some next => { s with viewerTileId := some next.id, viewerTexId := none, viewerTexKey := "" }
           | none => s
   | .toggleInspector => { s with inspectorOpen := !s.inspectorOpen }
   | .zoomBy delta =>
@@ -259,8 +270,11 @@ def reduce (s : FujiState) (ev : UiEvent) : FujiState :=
     let clampedNat : Nat := if next < 0 then 0 else next.toNat
     { s with rowHeightPx := clampRowHeight clampedNat }
   | .escape =>
-    if s.paletteOpen then { s with paletteOpen := false, paletteQuery := "" }
-    else if s.viewerTileId.isSome then { s with viewerTileId := none, viewerTexId := none }
-    else { s with selectedIds := [] }
+    if s.kitContextMenu.isSome then { s with kitContextMenu := none }
+    else if s.paletteOpen || s.kitPalette.isOpen then
+      { s with paletteOpen := false, paletteQuery := "", kitPalette := s.kitPalette.close }
+    else if s.viewerTileId.isSome then
+      { s with viewerTileId := none, viewerTexId := none, viewerTexKey := "" }
+    else syncSelectionFields s {}
 
 end FujiDesktop

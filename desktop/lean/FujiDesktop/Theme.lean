@@ -1,24 +1,25 @@
+import LeanUI.Kit.Theme
 /-!
-# FujiDesktop.Theme — Orb Obsidian (Dark) + Quiet Ink Paper (Light) palette tokens (`0` FFI)
+# FujiDesktop.Theme — `LeanUI.Kit.Theme` Operational + `#0B0B0C` Darkroom tokens (`0` FFI)
 
-Aligned pixel-for-pixel with `Th0rgal/orb`, `Th0rgal/omarchnix` (`starship-subtle` /
-`starship-subtle-light`), and the Quiet Ink photography aesthetic of `fuji-bridge` v1.
+Migrated onto `Th0rgal/lean-ui`:
+- Frosted sidebar alpha locked to `ui-style`: `78%` (`0x121313C7`) Dark / `86%` (`0xF6F6F4DB`) Light.
+- Canonical 3-font triad: `IBM Plex Sans` (UI), `Michelangelus` (editorial serif, replacing `"IBM Plex Serif"`),
+  and `Lilex` (`tnum` tabular metrics).
 -/
 namespace FujiDesktop
 
-abbrev Color := UInt32 -- 0xRRGGBBAA
-
-inductive ThemeMode where
-  | dark
-  | light
-  deriving DecidableEq, Repr, Inhabited
+abbrev Color := LeanUI.Color -- 0xRRGGBBAA
+abbrev ThemeMode := LeanUI.Kit.Theme.ThemeMode
 
 structure Palette where
   bg : Color
   bgSidebar : Color
   surface : Color
   surfaceElevated : Color
+  darkroom : Color
   border : Color
+  borderSoft : Color
   fgStrong : Color
   fg : Color
   fgMuted : Color
@@ -32,46 +33,59 @@ structure Palette where
   photoCornerPx : Nat
   deriving DecidableEq, Repr, Inhabited
 
-def palette : ThemeMode → Palette
+def kitTheme (mode : ThemeMode) (frosted : Bool := true) : LeanUI.Theme :=
+  LeanUI.Kit.Theme.resolveTheme .operational mode frosted
+
+def darkroomKitTheme : LeanUI.Theme :=
+  LeanUI.Kit.Theme.resolveTheme .darkroom .dark false
+
+def palette (mode : ThemeMode) : Palette :=
+  let t := kitTheme mode true
+  let p := t.palette
+  match mode with
   | .dark =>
-    { bg := 0x141414FF
-      bgSidebar := 0x121313C2
-      surface := 0x1A1918FF
-      surfaceElevated := 0x212121FF
-      border := 0xFFFFFF14
-      fgStrong := 0xE6E6E5FF
-      fg := 0xD8D8D7FF
-      fgMuted := 0x9A9A98FF
-      fgSubtle := 0x6C6C6BFF
-      good := 0x199E70FF
-      bad := 0xE05D5DFF
+    { bg := p.canvas               -- 0x141414FF
+      bgSidebar := p.sidebar       -- 0x121313C7 (78% frosted)
+      surface := p.surface
+      surfaceElevated := p.elevatedSurface
+      darkroom := LeanUI.Kit.Theme.darkroomPalette.canvas
+      border := p.border           -- 0x2C2C2CFF
+      borderSoft := p.borderSubtle
+      fgStrong := p.textStrong
+      fg := p.textPrimary
+      fgMuted := p.textMuted
+      fgSubtle := p.textFaint
+      good := p.success            -- 0x199E70FF
+      bad := p.danger
       badWash := 0x2A1A13FF
-      accent := 0x86AEE4FF
+      accent := p.accent           -- 0x86AEE4FF
       amber := 0xD9B23AFF
-      sidebarOpacityPct := 76
+      sidebarOpacityPct := 78
       photoCornerPx := 6 }
   | .light =>
-    { bg := 0xFBFAF6FF
-      bgSidebar := 0xF6F6F4B8
-      surface := 0xF3F1EBFF
-      surfaceElevated := 0xE9E5DBFF
-      border := 0xE0DFD9FF
-      fgStrong := 0x171614FF
-      fg := 0x26231EFF
-      fgMuted := 0x5C574DFF
-      fgSubtle := 0x8A8478FF
-      good := 0x10855BFF
-      bad := 0xCC3B3BFF
+    { bg := p.canvas               -- 0xFFFFFFFF
+      bgSidebar := p.sidebar       -- 0xF6F6F4DB (86% frosted!)
+      surface := p.surface
+      surfaceElevated := p.elevatedSurface
+      darkroom := LeanUI.Kit.Theme.darkroomPalette.canvas
+      border := p.border           -- 0xE0DFD9FF
+      borderSoft := p.borderSubtle
+      fgStrong := p.textStrong
+      fg := p.textPrimary
+      fgMuted := p.textMuted
+      fgSubtle := p.textFaint
+      good := p.success            -- 0x1E7A45FF
+      bad := p.danger
       badWash := 0xFCEFE8FF
-      accent := 0x2D6FD1FF
-      amber := 0xC98500FF
-      sidebarOpacityPct := 72
+      accent := p.accent           -- 0x2F6BD8FF
+      amber := 0x876A0AFF
+      sidebarOpacityPct := 86
       photoCornerPx := 6 }
 
 structure FontStack where
-  uiSans : String := "IBM Plex Sans"
-  metricsMono : String := "Lilex"
-  editorialSerif : String := "IBM Plex Serif"
+  uiSans : String := LeanUI.Kit.Theme.canonicalFonts.uiSans
+  metricsMono : String := LeanUI.Kit.Theme.canonicalFonts.metricsMono
+  editorialSerif : String := LeanUI.Kit.Theme.canonicalFonts.editorialSerif -- "Michelangelus"
   deriving DecidableEq, Repr, Inhabited
 
 def defaultFonts : FontStack := {}
