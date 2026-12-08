@@ -89,3 +89,14 @@ cargo run -p fuji-daemon --bin fuji-bridge-cli -- \
 Protocol details, hardware quirks, and the `lean-ui` live Wayland integration roadmap: [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
 <sub>MIT licensed. Not affiliated with FUJIFILM Corporation.</sub>
+
+<!-- thin-repo-kit:contributing -->
+## Contributing
+
+Pull requests are mechanically triaged into `tier:docs-only`, `tier:mechanical-only` (fast-tracked), and `tier:spec-or-tcb-delta` (30-second Spec Brief + `CODEOWNERS` review):
+
+```bash
+turbo-lean cache pull --project-dir desktop/lean && turbo-lean pr-verify --project-dir desktop/lean
+```
+
+See [**`CONTRIBUTING.md`**](CONTRIBUTING.md) for the PR lanes & rules, and [**`ROADMAP.md`**](ROADMAP.md) for active tracks to avoid overlapping and self-contained targets ready to grab.
