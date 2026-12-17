@@ -492,22 +492,27 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
   match ev with
   | .time ms => ({ m with lastEventMs := ms }, none)
   | .text txt =>
-    if st.kitPalette.isOpen then
+    if st.kitContextMenu.isSome then (m, none)
+    else if st.kitPalette.isOpen then
       let kp := st.kitPalette.insertText txt
       onlyUi { st with kitPalette := kp, paletteQuery := kp.query }
     else (m, none)
-  | .preedit pre _ _ =>
-    if st.kitPalette.isOpen then
-      onlyUi { st with kitPalette := st.kitPalette.setPreedit pre }
+  | .preedit pre cb ce =>
+    if st.kitContextMenu.isSome then (m, none)
+    else if st.kitPalette.isOpen then
+      onlyUi { st with kitPalette := st.kitPalette.setPreeditWithCaret pre cb ce }
     else (m, none)
-  | .imeBatch _ _ commit pre _ _ =>
-    if st.kitPalette.isOpen then
-      let kp := (st.kitPalette.insertText commit).setPreedit pre
+  | .imeBatch delBefore delAfter commit pre cb ce =>
+    if st.kitContextMenu.isSome then (m, none)
+    else if st.kitPalette.isOpen then
+      let kp := st.kitPalette.applyImeBatchWithCaret delBefore delAfter commit pre cb ce
       onlyUi { st with kitPalette := kp, paletteQuery := kp.query }
     else (m, none)
 
   | .activate eid =>
-    if st.kitPalette.isOpen then
+    if st.kitContextMenu.isSome then
+      (m, none)
+    else if st.kitPalette.isOpen then
       if eid >= paletteRowHitBase && eid < paletteRowHitBase + 100 then
         let filtered := st.kitPalette.filterItems (Ui.buildPaletteCatalog st)
         match filtered[eid - paletteRowHitBase]? with
@@ -583,17 +588,19 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       let s1 := reduce st (.stepViewer 1)
       match s1.viewerTileId with | some id => openTile s1 id | none => onlyUi s1
     else if eid >= Ui.idTileBase then
-      if st.kitContextMenu.isSome then (m, none)
+      if st.kitContextMenu.isSome || st.viewerTileId.isSome || st.page != .photos then (m, none)
       else
         let tileId := eid - Ui.idTileBase
-        let shiftHeld := (st.modsHeld &&& 0x01) != 0
-        let cmdOrCtrlHeld := (st.modsHeld &&& 0x0A) != 0
-        if shiftHeld then
-          onlyUi (reduce st (.rangeSelect tileId))
-        else if cmdOrCtrlHeld || st.tab == .camera then
-          onlyUi (reduce st (.toggleSelect tileId))
+        if !(activeTiles st).any (·.id == tileId) then (m, none)
         else
-          openTile st tileId
+          let shiftHeld := (st.modsHeld &&& 0x01) != 0
+          let cmdOrCtrlHeld := (st.modsHeld &&& 0x0A) != 0
+          if shiftHeld then
+            onlyUi (reduce st (.rangeSelect tileId))
+          else if cmdOrCtrlHeld || st.tab == .camera then
+            onlyUi (reduce st (.toggleSelect tileId))
+          else
+            openTile st tileId
     else
       (m, none)
 
@@ -611,13 +618,15 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       let sh := { st.shellLayout with sidebarVisible := st.sidebarOpen }
       let (sh', consumed) := sh.onDividerButton lx down m.lastEventMs.toNat
       if consumed then onlyUi { st with shellLayout := sh' } else (m, none)
-    else if btn == 0x111 && down && !st.kitPalette.isOpen && st.viewerTileId.isNone then
+    else if btn == 0x111 && down && !st.kitPalette.isOpen && st.page == .photos && st.viewerTileId.isNone then
       match hitTest rt.hitRegions x y with
       | some eid =>
         if eid >= Ui.idTileBase then
           let tileId := eid - Ui.idTileBase
-          let s1 := reduce st (.contextSelect tileId)
-          onlyUi { s1 with kitContextMenu := some (Ui.buildFujiContextMenu s1 lx ly) }
+          if !(activeTiles st).any (·.id == tileId) then (m, none)
+          else
+            let s1 := reduce st (.contextSelect tileId)
+            onlyUi { s1 with kitContextMenu := some (Ui.buildFujiContextMenu s1 lx ly) }
         else onlyUi { st with kitContextMenu := none }
       | none => onlyUi { st with kitContextMenu := none }
     else
@@ -628,18 +637,28 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
     let ly : Int := y / (subPerPx : Int)
     let m := { m with lastPointerX := lx, lastPointerY := ly }
     if let some cm := st.kitContextMenu then
-      ({ m with ui := { st with kitContextMenu := some (ContextMenu.onPointerMove cm vw vh lx ly) } }, some vp)
+      let cm' := ContextMenu.onPointerMove cm vw vh lx ly
+      if cm' != cm then ({ m with ui := { st with kitContextMenu := some cm' } }, some vp)
+      else (m, none)
     else if st.shellLayout.resizingDivider then
       let (sh', changed) := st.shellLayout.onDividerDrag lx
       ({ m with ui := { st with shellLayout := sh' } }, if changed then some vp else none)
     else
-      (m, some vp)
+      (m, none)
 
   | .pointerLeave =>
-    (m, some vp)
+    (m, none)
 
-  | .scroll _ _ _ dy =>
-    if st.viewerTileId.isSome || st.kitPalette.isOpen then (m, none)
+  | .scroll x _ _ dy =>
+    if st.kitContextMenu.isSome then (m, none)
+    else if st.kitPalette.isOpen then
+      let filtered := st.kitPalette.filterItems (Ui.buildPaletteCatalog st)
+      let kp := st.kitPalette.onScroll filtered.size dy
+      if kp == st.kitPalette then (m, none)
+      else onlyUi { st with kitPalette := kp }
+        (if kp.selectedIdx == st.kitPalette.selectedIdx then none else some vp)
+    else if st.viewerTileId.isSome ||
+        (st.sidebarOpen && x / (subPerPx : Int) < st.shellLayout.effectiveSidebarWidthPx) then (m, none)
     else
       let limit := (rt.scrollRegions.find? (·.id == Ui.idGridScroll)).map (·.limitY) |>.getD 0
       let step := (dy * 165) / 100
@@ -673,54 +692,63 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
     let st := { st with modsHeld := nextMods }
     let hasSuperOrCtrl := (nextMods &&& 0x0A) != 0
 
-    let filtered := st.kitPalette.filterItems (Ui.buildPaletteCatalog st)
-    let (kpNext, activated?, palConsumed) := st.kitPalette.onKey filtered sym nextMods isRepeat
-    if palConsumed then
-      let s1 := { st with kitPalette := kpNext, paletteOpen := kpNext.isOpen, paletteQuery := kpNext.query }
-      match activated? with
-      | some it => executePaletteItem s1 it
+    if let some cm := st.kitContextMenu then
+      let (nextCm, chosen?) := ContextMenu.onKey cm sym
+      let s1 := { st with kitContextMenu := nextCm }
+      match chosen? with
+      | some it => executeContextAction s1 it
       | none => onlyUi s1
-    else if symBit != 0 then
-      onlyUi st none
-    else if sym == 0xFF1B then
-      onlyUi (reduce st .escape)
-    else if hasSuperOrCtrl && (sym == 0x61 || sym == 0x41) && st.viewerTileId.isNone then
-      onlyUi (reduce st .selectAllActive)
-    else if sym == 0xFF0D && st.viewerTileId.isNone && !st.selection.selected.isEmpty then
-      match st.selection.primary.orElse (fun _ => st.selection.selected.head?) with
-      | some tid => openTile st tid
-      | none => onlyUi st none
-    else if sym == 0xFF51 && st.viewerTileId.isSome then
-      let s1 := reduce st (.stepViewer (-1))
-      match s1.viewerTileId with | some id => openTile s1 id | none => onlyUi s1
-    else if sym == 0xFF53 && st.viewerTileId.isSome then
-      let s1 := reduce st (.stepViewer 1)
-      match s1.viewerTileId with | some id => openTile s1 id | none => onlyUi s1
-    else if (sym == 0x66 || sym == 0x46 || sym == 0x20) && st.viewerTileId.isSome then
-      toggleViewerLike st
-    else if hasSuperOrCtrl && (sym == 0x62 || sym == 0x42) then
-      onlyUi (reduce st .toggleSidebar)
-    else if sym == 0x74 || sym == 0x54 then
-      onlyUi (reduce st .toggleTheme)
-    else if sym == 0x69 || sym == 0x49 then
-      if st.viewerTileId.isSome then onlyUi (reduce st .toggleInspector)
-      else triggerImportSelection st
-    else if sym == 0x73 || sym == 0x53 then
-      withCmd st (.scanCamera "usb")
-    else if sym == 0x77 || sym == 0x57 then
-      withCmd st (.scanCamera "ble-wifi")
-    else if sym == 0x31 then
-      onlyUi (reduce { st with page := .photos } (.switchTab .camera))
-    else if sym == 0x32 then
-      onlyUi (reduce { st with page := .photos } (.switchTab .imported))
-    else if sym == 0x2B || sym == 0x3D then
-      onlyUi (reduce st (.zoomBy 30))
-    else if sym == 0x2D then
-      onlyUi (reduce st (.zoomBy (-30)))
-    else if sym == 0xFFC2 then
-      withCmd st .refreshAll
     else
-      onlyUi st none
+      let filtered := st.kitPalette.filterItems (Ui.buildPaletteCatalog st)
+    let logH : Nat := max 1 (((max 0 rt.viewportDeviceRect.h).toNat * 120) / max 1 rt.wayland.scale120)
+    let pageRows := paletteMaxVisibleRows logH
+    let (kpNext, activated?, palConsumed) := st.kitPalette.onKey filtered sym nextMods isRepeat pageRows
+      if palConsumed then
+        let s1 := { st with kitPalette := kpNext, paletteOpen := kpNext.isOpen, paletteQuery := kpNext.query }
+        match activated? with
+        | some it => executePaletteItem s1 it
+        | none => onlyUi s1
+      else if symBit != 0 then
+        onlyUi st none
+      else if sym == 0xFF1B then
+        onlyUi (reduce st .escape)
+      else if hasSuperOrCtrl && (sym == 0x61 || sym == 0x41) && st.viewerTileId.isNone then
+        onlyUi (reduce st .selectAllActive)
+      else if sym == 0xFF0D && st.viewerTileId.isNone && !st.selection.selected.isEmpty then
+        match st.selection.primary.orElse (fun _ => st.selection.selected.head?) with
+        | some tid => openTile st tid
+        | none => onlyUi st none
+      else if sym == 0xFF51 && st.viewerTileId.isSome then
+        let s1 := reduce st (.stepViewer (-1))
+        match s1.viewerTileId with | some id => openTile s1 id | none => onlyUi s1
+      else if sym == 0xFF53 && st.viewerTileId.isSome then
+        let s1 := reduce st (.stepViewer 1)
+        match s1.viewerTileId with | some id => openTile s1 id | none => onlyUi s1
+      else if (sym == 0x66 || sym == 0x46 || sym == 0x20) && st.viewerTileId.isSome then
+        toggleViewerLike st
+      else if hasSuperOrCtrl && (sym == 0x62 || sym == 0x42) then
+        onlyUi (reduce st .toggleSidebar)
+      else if sym == 0x74 || sym == 0x54 then
+        onlyUi (reduce st .toggleTheme)
+      else if sym == 0x69 || sym == 0x49 then
+        if st.viewerTileId.isSome then onlyUi (reduce st .toggleInspector)
+        else triggerImportSelection st
+      else if sym == 0x73 || sym == 0x53 then
+        withCmd st (.scanCamera "usb")
+      else if sym == 0x77 || sym == 0x57 then
+        withCmd st (.scanCamera "ble-wifi")
+      else if sym == 0x31 then
+        onlyUi (reduce { st with page := .photos } (.switchTab .camera))
+      else if sym == 0x32 then
+        onlyUi (reduce { st with page := .photos } (.switchTab .imported))
+      else if sym == 0x2B || sym == 0x3D then
+        onlyUi (reduce st (.zoomBy 30))
+      else if sym == 0x2D then
+        onlyUi (reduce st (.zoomBy (-30)))
+      else if sym == 0xFFC2 then
+        withCmd st .refreshAll
+      else
+        onlyUi st none
 
   | .windowFocus false =>
     onlyUi { st with modsHeld := 0 } none
@@ -746,6 +774,26 @@ def runSelfTest : IO UInt32 := do
   -- 2. Verify Escape & zoom bounds
   let s0 := initialDemoState .dark
   let s1 := reduce s0 .openPalette
+  let rt : Runtime.RuntimeState LiveModel := { app := { ui := s0 } }
+  let idle := rt.stepEvent (handleEvent rt) (.pointerMove (400 * subPerPx) (200 * subPerPx))
+  if idle.damage.isSome || (idle.stepEvent (handleEvent idle) .pointerLeave).damage.isSome then
+    IO.eprintln "FAIL: idle background pointer events damaged the window"
+    return 1
+  let (_, sidebarDamage) := handleEvent
+    { rt with scrollRegions := [{ id := Ui.idGridScroll, bounds := rt.viewportDeviceRect, limitY := 640 }] }
+    rt.app (.scroll 0 0 0 64)
+  let (pal, palDamage) := handleEvent rt { ui := s1 } (.scroll 0 0 0 (42 * subPerPx))
+  if sidebarDamage.isSome || pal.ui.kitPalette.selectedIdx == s1.kitPalette.selectedIdx ||
+      pal.ui.scrollYSub != s1.scrollYSub || palDamage.isNone then
+    IO.eprintln "FAIL: wheel did not respect sidebar and palette routing"
+    return 1
+  let (sub1, sub1Dmg) := handleEvent rt { ui := s1 } (.scroll 0 0 0 (25 * subPerPx))
+  let (sub2, sub2Dmg) := handleEvent rt { ui := sub1.ui } (.scroll 0 0 0 (25 * subPerPx))
+  if sub1Dmg.isSome || sub1.ui.kitPalette.selectedIdx != s1.kitPalette.selectedIdx ||
+      sub1.ui.kitPalette.scrollRemainder == 0 || sub2Dmg.isNone ||
+      sub2.ui.kitPalette.selectedIdx == s1.kitPalette.selectedIdx then
+    IO.eprintln "FAIL: sub-row palette wheel dropped scrollRemainder"
+    return 1
   let s2 := reduce s1 .escape
   if s2.paletteOpen || s2.kitPalette.isOpen then
     IO.eprintln "FAIL: escape did not close palette"
@@ -774,6 +822,20 @@ def runSelfTest : IO UInt32 := do
     IO.eprintln "FAIL: contextSelect outside selection failed to clear"
     return 1
 
+  -- Wave 6B: ContextMenu blocks wheel/activate & stale tile hit after tab switch is inert
+  let sCm := { s0 with kitContextMenu := some (Ui.buildFujiContextMenu s0 100 100) }
+  let rtCm : Runtime.RuntimeState LiveModel :=
+    { app := { ui := sCm }, scrollRegions := [{ id := Ui.idGridScroll, bounds := rt.viewportDeviceRect, limitY := 640 }] }
+  let (cmScrolled, cmDmg) := handleEvent rtCm { ui := sCm } (.scroll (500 * subPerPx) (300 * subPerPx) 0 64)
+  let camOnlyId := (s0.cameraTiles.head?.map (·.id)).getD 101
+  let sImportedEmpty := { (reduce s0 (.switchTab .imported)) with importedTiles := [] }
+  let (staleAct, staleDmg) := handleEvent { app := { ui := sImportedEmpty } } { ui := sImportedEmpty }
+    (.activate (Ui.idTileBase + camOnlyId))
+  if cmDmg.isSome || cmScrolled.ui.scrollYSub != sCm.scrollYSub ||
+      staleDmg.isSome || staleAct.ui.viewerTileId.isSome then
+    IO.eprintln "FAIL: ContextMenu wheel or stale tab tile activation leaked"
+    return 1
+
   -- 4. Verify justified grid & Slot-0 `TwoTierImageBank`
   let placed := layoutJustifiedGrid s0.cameraTiles 190 8 900
   if placed.length != s0.cameraTiles.length then
@@ -785,7 +847,7 @@ def runSelfTest : IO UInt32 := do
     IO.eprintln "FAIL: Fuji TwoTierImageBank Slot-0 sheet empty"
     return 1
 
-  IO.println s!"fuji-bridge-desktop self-test ok (tiles={placed.length}, serif={defaultFonts.editorialSerif}, lightSidebar=0xF6F6F4DB, rangeSelect=ok)"
+  IO.println s!"fuji-bridge-desktop self-test ok (tiles={placed.length}, serif={defaultFonts.editorialSerif}, lightSidebar=0xF6F6F4DB, rangeSelect=ok, idleDamage=0, paletteWheel=ok)"
   return 0
 
 private def openExtraFonts : IO Ui.ExtraFonts := do
@@ -912,6 +974,11 @@ def main (args : List String) : IO UInt32 := do
         (some wakeFd)
         (fun m => !m.pendingCmds.isEmpty)
         (animationVisible := fun rt => rt.app.ui.camera.busy)
+        (focusTraps := fun m =>
+          if m.ui.kitContextMenu.isSome then [[]]
+          else if m.ui.kitPalette.isOpen then
+            [paletteCardHitId :: (List.range 100).map (paletteRowHitBase + ·)]
+          else [])
         (images := fun m => m.currentImages)
         (cursorShape := fun rt =>
           if rt.app.ui.viewerTileId.isNone && rt.app.ui.sidebarOpen then
