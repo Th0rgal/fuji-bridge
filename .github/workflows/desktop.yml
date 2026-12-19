@@ -1,0 +1,23 @@
+name: Desktop
+on:
+  pull_request:
+    paths: ['desktop/**', 'nix/package.nix', 'flake.nix', 'flake.lock', '.github/workflows/desktop.yml']
+  push:
+    branches: [main]
+    paths: ['desktop/**', 'nix/package.nix', 'flake.nix', 'flake.lock', '.github/workflows/desktop.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    name: Build native desktop, proofs and self-test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+      - run: nix build .#default.leanDesktop --no-update-lock-file --no-link --print-build-logs
