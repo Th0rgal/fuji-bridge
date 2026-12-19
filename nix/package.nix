@@ -106,6 +106,7 @@ let
       export HOME="$TMPDIR/home"
       mkdir -p "$HOME"
       export LEAN_CC="${clang}/bin/clang"
+      export LEAN_AR="${binutils}/bin/ar"
       export PATH="$PATH:${leanToolchain}/bin"
       export LEANUI_TEXT_CFLAGS="$(pkg-config --cflags freetype2 harfbuzz fontconfig)"
       export CPATH="$(pkg-config --cflags-only-I wayland-client xkbcommon freetype2 harfbuzz fontconfig | sed 's/-I//g; s/ /:/g')''${CPATH:+:$CPATH}"
