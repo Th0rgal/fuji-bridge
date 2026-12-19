@@ -531,13 +531,16 @@ def buildFrame (rt : Runtime.RuntimeState FujiState) (fonts : ExtraFonts)
       let totalContentH : Nat := placed.foldl (fun acc p => max acc (p.y + p.h + 24)) 0
       let maxScrollPx : Nat := if totalContentH > tilesViewH.toNat then totalContentH - tilesViewH.toNat else 0
       let limitYSub : SubPx := maxScrollPx * subPerPx
-      let scrollPx : Int := (min st.scrollYSub limitYSub) / subPerPx
+      let effScrollSub : SubPx := min st.scrollYSub limitYSub
+      let scrollPx : Int := effScrollSub / subPerPx
+      let gridBoundsSub : Rect := subRect mainX tilesTopY mainW tilesViewH
+      let gridDragActive : Bool := rt.activeScrollbarDrag.any (·.regionId == idGridScroll)
 
       scrollRegions :=
         [{ id := idGridScroll
-           bounds := subRect gridX tilesTopY gridW tilesViewH
+           bounds := gridBoundsSub
            limitY := limitYSub
-           offsetY := min st.scrollYSub limitYSub
+           offsetY := effScrollSub
            hasScrollbar := limitYSub > 0 }]
 
       b := { b with prims := b.prims.push (.clipPush (devRect sc gridX tilesTopY gridW tilesViewH)) }
@@ -603,11 +606,11 @@ def buildFrame (rt : Runtime.RuntimeState FujiState) (fonts : ExtraFonts)
             b ← drawText b rt.monoFont 10 (tx + 10) (ty + th - 9) 0xF4F4F5FF (truncateStr rawCap maxCapChars)
 
       b := { b with prims := b.prims.push .clipPop }
-
       if limitYSub > 0 then
-        let barH : Int := max 28 ((tilesViewH * tilesViewH) / (max 1 totalContentH : Int))
-        let barY : Int := tilesTopY + ((tilesViewH - barH) * scrollPx) / max 1 (maxScrollPx : Int)
-        b := pushQuad b (gridX + gridW + 6) barY 4 barH pal.fgSubtle 2
+        let sbPrims := overlayScrollbarPrims sc st.theme.isDark gridBoundsSub limitYSub effScrollSub
+          st.gridScrollbar st.nowMs gridDragActive
+        if !sbPrims.isEmpty then
+          b := { b with prims := b.prims ++ sbPrims }
 
   | .recipes =>
     let listX := mainX + 20
@@ -621,10 +624,13 @@ def buildFrame (rt : Runtime.RuntimeState FujiState) (fonts : ExtraFonts)
     let totalH : Nat := st.recipes.length * (rowH.toNat + 10)
     let maxScrollPx : Nat := if totalH > cardsH.toNat then totalH - cardsH.toNat else 0
     let limitYSub : SubPx := maxScrollPx * subPerPx
-    let scrollPx : Int := (min st.scrollYSub limitYSub) / subPerPx
+    let effScrollSub : SubPx := min st.scrollYSub limitYSub
+    let scrollPx : Int := effScrollSub / subPerPx
+    let listBoundsSub : Rect := subRect mainX cardsY mainW cardsH
+    let listDragActive : Bool := rt.activeScrollbarDrag.any (·.regionId == idGridScroll)
     scrollRegions :=
-      [{ id := idGridScroll, bounds := subRect listX cardsY listW cardsH
-         limitY := limitYSub, offsetY := min st.scrollYSub limitYSub, hasScrollbar := limitYSub > 0 }]
+      [{ id := idGridScroll, bounds := listBoundsSub
+         limitY := limitYSub, offsetY := effScrollSub, hasScrollbar := limitYSub > 0 }]
     b := { b with prims := b.prims.push (.clipPush (devRect sc listX cardsY listW cardsH)) }
     if st.recipes.isEmpty then
       b ← drawText b rt.primaryFont 13 (listX + 4) (cardsY + 28) pal.fgMuted "No Fujifilm MakerNote recipes indexed yet."
@@ -645,6 +651,11 @@ def buildFrame (rt : Runtime.RuntimeState FujiState) (fonts : ExtraFonts)
           b ← drawText b rt.monoFont 10 (listX + 120) (ry + 68) pal.fgSubtle s!"Sample: {rg.sampleStem}"
         ry := ry + rowH + 10
     b := { b with prims := b.prims.push .clipPop }
+    if limitYSub > 0 then
+      let sbPrims := overlayScrollbarPrims sc st.theme.isDark listBoundsSub limitYSub effScrollSub
+        st.gridScrollbar st.nowMs listDragActive
+      if !sbPrims.isEmpty then
+        b := { b with prims := b.prims ++ sbPrims }
 
   | .backup =>
     let cx := mainX + 24
@@ -711,12 +722,18 @@ def buildFrame (rt : Runtime.RuntimeState FujiState) (fonts : ExtraFonts)
     showSearch := true
     showNew := false
   }
+  let sbDragActive : Bool := rt.activeScrollbarDrag.any (·.regionId == sidebarScrollId)
   let shellSpec : AppShellFrameSpec := {
     theme := theme
     layout := shellLayout
     topbar := topbarCfg
     sidebarRows := buildFujiSidebarRows st
     sidebarSelection := sbSel
+    sidebarScrollYPx := st.sidebarScroll.offsetPx
+    sidebarScrollSub := some st.sidebarScroll.offsetSub
+    sidebarScrollbar := st.sidebarScrollbar
+    sidebarScrollbarDragging := sbDragActive
+    nowMs := st.nowMs
     hoveredHitId := hov
     spinnerPhase := spinnerPhase
     stageWidget := some stageRoot
@@ -724,12 +741,15 @@ def buildFrame (rt : Runtime.RuntimeState FujiState) (fonts : ExtraFonts)
     stageCustomHitsSub := b.hits.toList
     contextMenu := st.kitContextMenu
     palette := st.kitPalette
-    paletteItems := buildPaletteCatalog st
+    paletteItems := if st.kitPalette.isOpen then buildPaletteCatalog st else #[]
     focus := rt.focus
   }
 
-  let (acFinal, clearCol, shellPrims, shellHits, shellFocus) ←
-    composeAppShellScene (toTreeShaper kFonts) b.ac bw bh sc shellSpec
+  let ((acFinal, clearCol, shellPrims, shellHits, shellFocus), shellScrollBoxes) ←
+    composeAppShellSceneWithScroll (toTreeShaper kFonts) b.ac bw bh sc shellSpec
+  let allScrollRegions :=
+    if st.kitContextMenu.isSome || st.kitPalette.isOpen then []
+    else toScrollRegions shellScrollBoxes ++ scrollRegions
 
   let finalPrims : Scene :=
     if rt.wayland.headless && shellLayout.sidebarVisible then
@@ -741,6 +761,6 @@ def buildFrame (rt : Runtime.RuntimeState FujiState) (fonts : ExtraFonts)
       shellPrims
   let finalClear : Color := if rt.wayland.headless then pal.bg else clearCol
 
-  return ((acFinal, finalClear, finalPrims, shellHits, shellFocus ++ b.focus.toList), scrollRegions)
+  return ((acFinal, finalClear, finalPrims, shellHits, shellFocus ++ b.focus.toList), allScrollRegions)
 
 end FujiDesktop.Ui

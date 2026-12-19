@@ -394,6 +394,10 @@ private structure LiveModel where
   lastPointerX : Int := 0
   lastPointerY : Int := 0
   lastEventMs : UInt32 := 0
+  scrollOwner : Nat := 0
+  gridLimitSub : SubPx := 0
+  sidebarLimitSub : SubPx := 0
+  lastSpinnerMs : Nat := 0
   spinnerPhase : Nat := 0
   currentImages : ImageStore := #[]
   deriving Inhabited
@@ -490,7 +494,7 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
     else onlyUi s
 
   match ev with
-  | .time ms => ({ m with lastEventMs := ms }, none)
+  | .time ms => ({ m with lastEventMs := ms, ui := { st with nowMs := ms.toNat } }, none)
   | .text txt =>
     if st.kitContextMenu.isSome then (m, none)
     else if st.kitPalette.isOpen then
@@ -588,7 +592,7 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       let s1 := reduce st (.stepViewer 1)
       match s1.viewerTileId with | some id => openTile s1 id | none => onlyUi s1
     else if eid >= Ui.idTileBase then
-      if st.kitContextMenu.isSome || st.viewerTileId.isSome || st.page != .photos then (m, none)
+      if st.kitContextMenu.isSome || st.viewerTileId.isSome || st.page != .photos || st.gridScroll.brakeCaptured then (m, none)
       else
         let tileId := eid - Ui.idTileBase
         if !(activeTiles st).any (·.id == tileId) then (m, none)
@@ -614,10 +618,20 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
         | some it => executeContextAction { st with kitContextMenu := nextMenu? } it
         | none => onlyUi { st with kitContextMenu := nextMenu? }
       else (m, none)
-    else if btn == 0x110 && st.viewerTileId.isNone && st.sidebarOpen && !st.kitPalette.isOpen then
+    else if btn == 0x110 && st.viewerTileId.isNone && !st.kitPalette.isOpen then
       let sh := { st.shellLayout with sidebarVisible := st.sidebarOpen }
-      let (sh', consumed) := sh.onDividerButton lx down m.lastEventMs.toNat
-      if consumed then onlyUi { st with shellLayout := sh' } else (m, none)
+      let (sh', consumed) := if st.sidebarOpen then sh.onDividerButton lx down m.lastEventMs.toNat else (sh, false)
+      if consumed then onlyUi { st with shellLayout := sh' }
+      else if down then
+        let (g1, gBraked) := st.gridScroll.onPointerButtonDown true
+        let (s1, sBraked) := st.sidebarScroll.onPointerButtonDown true
+        if gBraked || sBraked then ({ m with ui := { st with gridScroll := g1, sidebarScroll := s1 } }, none)
+        else (m, none)
+      else
+        let (g1, gSw) := st.gridScroll.onPointerButtonUp true
+        let (s1, sSw) := st.sidebarScroll.onPointerButtonUp true
+        if gSw || sSw then ({ m with ui := { st with gridScroll := g1, sidebarScroll := s1 } }, none)
+        else (m, none)
     else if btn == 0x111 && down && !st.kitPalette.isOpen && st.page == .photos && st.viewerTileId.isNone then
       match hitTest rt.hitRegions x y with
       | some eid =>
@@ -644,12 +658,33 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       let (sh', changed) := st.shellLayout.onDividerDrag lx
       ({ m with ui := { st with shellLayout := sh' } }, if changed then some vp else none)
     else
-      (m, none)
+      let gBar' := match rt.scrollRegions.find? (·.id == Ui.idGridScroll) with
+        | some r => st.gridScrollbar.onPointerMoveInBounds r.bounds x y
+        | none => st.gridScrollbar.onPointerLeave
+      let sBar' := match rt.scrollRegions.find? (·.id == sidebarScrollId) with
+        | some r => st.sidebarScrollbar.onPointerMoveInBounds r.bounds x y
+        | none => st.sidebarScrollbar.onPointerLeave
+      if gBar' != st.gridScrollbar || sBar' != st.sidebarScrollbar then
+        ({ m with ui := { st with gridScrollbar := gBar', sidebarScrollbar := sBar' } }, some vp)
+      else
+        (m, none)
 
   | .pointerLeave =>
-    (m, none)
+    let gBar' := st.gridScrollbar.onPointerLeave
+    let sBar' := st.sidebarScrollbar.onPointerLeave
+    let changed := gBar' != st.gridScrollbar || sBar' != st.sidebarScrollbar
+    ({ m with
+       scrollOwner := 0
+       ui := { st with
+         gridScroll := st.gridScroll.onScrollStop false st.nowMs
+         sidebarScroll := st.sidebarScroll.onScrollStop false st.nowMs
+         gridScrollbar := gBar'
+         sidebarScrollbar := sBar' } },
+     if changed then some vp else none)
 
   | .scroll x _ _ dy =>
+    let isFinger := rt.wayland.axisSource == 1 || rt.wayland.axisSource == 2
+    let nowMs := max st.nowMs m.lastEventMs.toNat
     if st.kitContextMenu.isSome then (m, none)
     else if st.kitPalette.isOpen then
       let filtered := st.kitPalette.filterItems (Ui.buildPaletteCatalog st)
@@ -657,18 +692,50 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       if kp == st.kitPalette then (m, none)
       else onlyUi { st with kitPalette := kp }
         (if kp.selectedIdx == st.kitPalette.selectedIdx then none else some vp)
-    else if st.viewerTileId.isSome ||
-        (st.sidebarOpen && x / (subPerPx : Int) < st.shellLayout.effectiveSidebarWidthPx) then (m, none)
+    else if st.viewerTileId.isSome then (m, none)
+    else if st.sidebarOpen && x / (subPerPx : Int) < st.shellLayout.effectiveSidebarWidthPx then
+      let sbLim := (rt.scrollRegions.find? (·.id == sidebarScrollId)).map (·.limitY) |>.getD m.sidebarLimitSub
+      if sbLim == 0 then (m, none)
+      else
+        let sp0 := st.sidebarScroll.withLimitSub sbLim
+        let sp1 := sp0.applyScrollDelta dy nowMs isFinger
+        let moved := sp1.offsetSub != st.sidebarScroll.offsetSub
+        let sBar := st.sidebarScrollbar.onScrollMoved moved nowMs
+        let nextSt := { st with sidebarScroll := sp1, sidebarScrollbar := sBar, nowMs := nowMs }
+        if moved || sBar != st.sidebarScrollbar then
+          ({ m with ui := nextSt, scrollOwner := 2, sidebarLimitSub := sbLim }, some vp)
+        else ({ m with ui := nextSt, scrollOwner := 2, sidebarLimitSub := sbLim }, none)
     else
-      let limit := (rt.scrollRegions.find? (·.id == Ui.idGridScroll)).map (·.limitY) |>.getD 0
-      let step := (dy * 165) / 100
-      let nextInt := Int.ofNat st.scrollYSub + step
-      let clamped := if nextInt < 0 then 0 else min limit nextInt.toNat
-      if clamped == st.scrollYSub then (m, none)
-      else onlyUi { st with scrollYSub := clamped }
+      let limit := (rt.scrollRegions.find? (·.id == Ui.idGridScroll)).map (·.limitY) |>.getD m.gridLimitSub
+      let sp0 := st.gridScroll.withLimitSub limit
+      let sp1 := sp0.applyScrollDelta dy nowMs isFinger
+      let nextOff := min limit sp1.offsetSub
+      let moved := nextOff != st.scrollYSub
+      let gBar := st.gridScrollbar.onScrollMoved moved nowMs
+      let nextSt := { st with scrollYSub := nextOff, gridScroll := sp1, gridScrollbar := gBar, nowMs := nowMs }
+      if moved || gBar != st.gridScrollbar then
+        ({ m with ui := nextSt, scrollOwner := 1, gridLimitSub := limit }, some vp)
+      else ({ m with ui := nextSt, scrollOwner := 1, gridLimitSub := limit }, none)
 
-  | .scrollTo _ off =>
-    onlyUi { st with scrollYSub := off }
+  | .scrollStop isFinger =>
+    let nowMs := max st.nowMs m.lastEventMs.toNat
+    let modalOpen := st.kitContextMenu.isSome || st.kitPalette.isOpen || st.viewerTileId.isSome
+    let gNext := st.gridScroll.onScrollStop (isFinger && !modalOpen && m.scrollOwner == 1) nowMs
+    let sNext := st.sidebarScroll.onScrollStop (isFinger && !modalOpen && m.scrollOwner == 2) nowMs
+    let nextSt := { st with gridScroll := gNext, sidebarScroll := sNext, nowMs := nowMs }
+    ({ m with ui := nextSt, scrollOwner := 0 }, if gNext.coasting || sNext.coasting then some vp else none)
+
+  | .scrollTo regId off =>
+    let nowMs := max st.nowMs m.lastEventMs.toNat
+    if regId == sidebarScrollId then
+      let lim := (rt.scrollRegions.find? (·.id == sidebarScrollId)).map (·.limitY) |>.getD m.sidebarLimitSub
+      let sp' := st.sidebarScroll.setOffsetSub lim off
+      onlyUi { st with sidebarScroll := sp', sidebarScrollbar := st.sidebarScrollbar.onScrollMoved true nowMs, nowMs := nowMs }
+    else
+      let lim := (rt.scrollRegions.find? (·.id == Ui.idGridScroll)).map (·.limitY) |>.getD m.gridLimitSub
+      let sp' := st.gridScroll.setOffsetSub lim off
+      let clamped := min lim sp'.offsetSub
+      onlyUi { st with scrollYSub := clamped, gridScroll := sp', gridScrollbar := st.gridScrollbar.onScrollMoved true nowMs, nowMs := nowMs }
 
   | .modifiers mods =>
     onlyUi { st with modsHeld := mods } none
@@ -751,7 +818,18 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
         onlyUi st none
 
   | .windowFocus false =>
-    onlyUi { st with modsHeld := 0 } none
+    let gBar' := st.gridScrollbar.onWindowBlur
+    let sBar' := st.sidebarScrollbar.onWindowBlur
+    let changed := gBar' != st.gridScrollbar || sBar' != st.sidebarScrollbar
+    ({ m with
+       scrollOwner := 0
+       ui := { st with
+         modsHeld := 0
+         gridScroll := st.gridScroll.onScrollStop false st.nowMs
+         sidebarScroll := st.sidebarScroll.onScrollStop false st.nowMs
+         gridScrollbar := gBar'
+         sidebarScrollbar := sBar' } },
+     if changed then some vp else none)
   | .resize _ _ | .scale _ =>
     (m, some vp)
   | _ => (m, none)
@@ -956,9 +1034,36 @@ def main (args : List String) : IO UInt32 := do
         (fun rt => do
           let mut model := rt.app
           let mut dmg : Damage := none
-          if model.ui.camera.busy then
-            model := { model with spinnerPhase := (model.spinnerPhase + 1) % 60 }
+          let nowMs ← IO.monoMsNow
+          let prevNowMs := model.ui.nowMs
+          let gLim := (rt.scrollRegions.find? (·.id == Ui.idGridScroll)).map (·.limitY) |>.getD model.gridLimitSub
+          let sLim := (rt.scrollRegions.find? (·.id == sidebarScrollId)).map (·.limitY) |>.getD model.sidebarLimitSub
+          let gDrag := rt.activeScrollbarDrag.any (·.regionId == Ui.idGridScroll)
+          let sDrag := rt.activeScrollbarDrag.any (·.regionId == sidebarScrollId)
+          let prevGridOp := model.ui.gridScrollbar.opacity (gLim > 0) prevNowMs gDrag
+          let prevSbOp := model.ui.sidebarScrollbar.opacity (sLim > 0) prevNowMs sDrag
+          model := { model with gridLimitSub := gLim, sidebarLimitSub := sLim, ui := { model.ui with nowMs := nowMs } }
+          if model.ui.gridScroll.coasting then
+            let sp0 := model.ui.gridScroll.withLimitSub gLim
+            let (sp1, moved) := sp0.stepCoastSub nowMs
+            let nextOff := min gLim sp1.offsetSub
+            let gBar := model.ui.gridScrollbar.onScrollMoved moved nowMs
+            model := { model with ui := { model.ui with scrollYSub := nextOff, gridScroll := sp1, gridScrollbar := gBar } }
+            if moved then dmg := some rt.viewportDeviceRect
+          if model.ui.sidebarScroll.coasting then
+            let sp0 := model.ui.sidebarScroll.withLimitSub sLim
+            let (sp1, moved) := sp0.stepCoastSub nowMs
+            let sBar := model.ui.sidebarScrollbar.onScrollMoved moved nowMs
+            model := { model with ui := { model.ui with sidebarScroll := sp1, sidebarScrollbar := sBar } }
+            if moved then dmg := some rt.viewportDeviceRect
+          let curGridOp := model.ui.gridScrollbar.opacity (gLim > 0) nowMs gDrag
+          let curSbOp := model.ui.sidebarScrollbar.opacity (sLim > 0) nowMs sDrag
+          if curGridOp != prevGridOp || curSbOp != prevSbOp then
             dmg := some rt.viewportDeviceRect
+          if model.ui.camera.busy && rt.windowFocused && model.ui.sidebarOpen && model.ui.viewerTileId.isNone then
+            if nowMs >= model.lastSpinnerMs + 83 then
+              model := { model with spinnerPhase := (model.spinnerPhase + 5) % 60, lastSpinnerMs := nowMs }
+              dmg := some rt.viewportDeviceRect
           if !model.pendingCmds.isEmpty then
             for c in model.pendingCmds do
               spawnCommand c qRef bankRef notify
@@ -973,7 +1078,22 @@ def main (args : List String) : IO UInt32 := do
         (fun _ _ _ => none)
         (some wakeFd)
         (fun m => !m.pendingCmds.isEmpty)
-        (animationVisible := fun rt => rt.app.ui.camera.busy)
+        (animationVisible := fun rt =>
+          let m := rt.app
+          let st := m.ui
+          let gDrag := rt.activeScrollbarDrag.any (·.regionId == Ui.idGridScroll)
+          let sDrag := rt.activeScrollbarDrag.any (·.regionId == sidebarScrollId)
+          let spinVis := st.camera.busy && rt.windowFocused && st.sidebarOpen && st.viewerTileId.isNone
+          spinVis || st.gridScroll.coasting || st.sidebarScroll.coasting ||
+          st.gridScrollbar.needsAnimationTick (m.gridLimitSub > 0) st.nowMs gDrag ||
+          st.sidebarScrollbar.needsAnimationTick (m.sidebarLimitSub > 0) st.nowMs sDrag)
+        (animationPeriodMs := fun rt =>
+          let m := rt.app
+          let st := m.ui
+          if st.gridScroll.coasting || st.sidebarScroll.coasting then 8
+          else if st.gridScrollbar.needsAnimationTick (m.gridLimitSub > 0) st.nowMs false ||
+                  st.sidebarScrollbar.needsAnimationTick (m.sidebarLimitSub > 0) st.nowMs false then 16
+          else 83)
         (focusTraps := fun m =>
           if m.ui.kitContextMenu.isSome then [[]]
           else if m.ui.kitPalette.isOpen then

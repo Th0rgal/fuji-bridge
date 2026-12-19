@@ -138,6 +138,11 @@ structure FujiState where
   backups : List BackupEntry := []
   diagLines : List String := []
   scrollYSub : Nat := 0
+  gridScroll : LeanUI.Kit.AppShell.ScrollPhysics := {}
+  sidebarScroll : LeanUI.Kit.AppShell.ScrollPhysics := {}
+  gridScrollbar : LeanUI.Kit.AppShell.OverlayScrollbarState := {}
+  sidebarScrollbar : LeanUI.Kit.AppShell.OverlayScrollbarState := {}
+  nowMs : Nat := 0
   viewerTexId : Option Nat := none
   viewerTexKey : String := ""
   viewerRecipeRows : List (String × String) := []
@@ -203,11 +208,12 @@ def syncSelectionFields (s : FujiState) (sel : LeanUI.Kit.SelectionState Nat) : 
 def reduce (s : FujiState) (ev : UiEvent) : FujiState :=
   match ev with
   | .switchPage p =>
-    { s with page := p, paletteOpen := false, kitPalette := s.kitPalette.close, kitContextMenu := none, scrollYSub := 0 }
+    { s with page := p, paletteOpen := false, kitPalette := s.kitPalette.close, kitContextMenu := none,
+             scrollYSub := 0, gridScroll := {} }
   | .switchTab t =>
-    syncSelectionFields { s with tab := t, kitContextMenu := none, scrollYSub := 0 } {}
+    syncSelectionFields { s with tab := t, kitContextMenu := none, scrollYSub := 0, gridScroll := {} } {}
   | .setFormat f => { s with format := f }
-  | .setFilter f => { s with filter := f, scrollYSub := 0 }
+  | .setFilter f => { s with filter := f, scrollYSub := 0, gridScroll := {} }
   | .toggleTheme =>
     { s with theme := s.theme.toggle }
   | .toggleSidebar => { s with sidebarOpen := !s.sidebarOpen }
