@@ -174,7 +174,7 @@ if [[ -z "''${FUJI_BRIDGE_PHOTOS_DIR:-}" ]]; then
   fi
 fi
 export FUJI_BRIDGE_CLI="$SELF_DIR/fuji-bridge-cli"
-export PATH="$SELF_DIR:${lib.makeBinPath [ dbus xdg-utils ]}:$PATH"
+export PATH="$SELF_DIR:${lib.makeBinPath [ rclone dbus xdg-utils ]}:$PATH"
 export LD_LIBRARY_PATH="${lib.makeLibraryPath [ vulkan-loader ]}:/run/opengl-driver/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 if [[ ! -S "$FUJI_BRIDGE_SOCKET" ]]; then

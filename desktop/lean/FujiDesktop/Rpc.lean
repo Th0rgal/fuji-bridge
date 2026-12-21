@@ -104,13 +104,19 @@ structure LibraryData where
   photosDir : String := ""
   totalFiles : Nat := 0
   archivedCount : Nat := 0
+  offloadedRafs : Nat := 0
+  offloadableRafBytes : Nat := 0
   tiles : List PhotoTile := []
   deriving Repr, Inhabited
 
 private def parseTileRow (idx : Nat) (cols : List String) : Option PhotoTile :=
-  -- Row format: TILE \t id \t stem \t w \t h \t hasJpg \t hasRaw \t archB2 \t film \t sizeBytes \t captured \t filePath \t rawPath \t thumbPath \t thumbW \t thumbH \t handle
+  -- Row format: TILE \t id \t stem \t w \t h \t hasJpg \t hasRaw \t archB2 \t film \t sizeBytes \t captured \t filePath \t rawPath \t thumbPath \t thumbW \t thumbH \t handle [\t rawOffloaded \t rawB2Name]
   match cols with
-  | "TILE" :: idS :: stem :: wS :: hS :: jpgS :: rawS :: b2S :: film :: szS :: cap :: fPath :: rPath :: tPath :: twS :: thS :: hdlS :: _ =>
+  | "TILE" :: idS :: stem :: wS :: hS :: jpgS :: rawS :: b2S :: film :: szS :: cap :: fPath :: rPath :: tPath :: twS :: thS :: hdlS :: rest =>
+    let (rawOff, rawB2) := match rest with
+      | offS :: b2Name :: _ => (offS == "1", b2Name)
+      | offS :: [] => (offS == "1", "")
+      | [] => (false, "")
     some {
       id := idS.toNat?.getD (idx + 1)
       stem := stem
@@ -119,6 +125,8 @@ private def parseTileRow (idx : Nat) (cols : List String) : Option PhotoTile :=
       hasJpeg := jpgS == "1"
       hasRaw := rawS == "1"
       archivedB2 := b2S == "1"
+      rawOffloaded := rawOff
+      rawB2Name := rawB2
       recipeFilm := film
       sizeBytes := szS.toNat?.getD 0
       captured := cap
@@ -139,6 +147,8 @@ def fetchLibrary (limit : Nat := 60) : IO (Except String LibraryData) := do
     let mut photosDir := ""
     let mut totalFiles := 0
     let mut archivedCount := 0
+    let mut offloadedRafs := 0
+    let mut offloadableRafBytes := 0
     let mut tiles : Array PhotoTile := #[]
     for line in lines do
       let cols := line.splitOn "\t"
@@ -146,10 +156,12 @@ def fetchLibrary (limit : Nat := 60) : IO (Except String LibraryData) := do
       | "META" :: "photos_dir" :: v :: _ => photosDir := v
       | "META" :: "total_files" :: v :: _ => totalFiles := v.toNat?.getD 0
       | "META" :: "archived_b2" :: v :: _ => archivedCount := v.toNat?.getD 0
+      | "META" :: "offloaded_rafs" :: v :: _ => offloadedRafs := v.toNat?.getD 0
+      | "META" :: "offloadable_raf_bytes" :: v :: _ => offloadableRafBytes := v.toNat?.getD 0
       | _ =>
         if let some t := parseTileRow tiles.size cols then
           tiles := tiles.push t
-    return .ok { photosDir, totalFiles, archivedCount, tiles := tiles.toList }
+    return .ok { photosDir, totalFiles, archivedCount, offloadedRafs, offloadableRafBytes, tiles := tiles.toList }
 
 def fetchRecipes : IO (Except String (List RecipeGroup)) := do
   match ← runCli #["ui", "recipes"] with
@@ -515,5 +527,50 @@ def openInFolder (tile : PhotoTile) (photosDir : String) : IO (Except String Str
       return .ok s!"Opened library folder {fallbackDir}"
     catch e =>
       return .error s!"Failed to open folder {fallbackDir}: {e}"
+
+/-- Hand off `photosDir` to local `folio-photosd` (`import_dir --source fuji` + `sync_now`)
+    so freshly imported Fuji photos appear in Folio Photos Desktop & Android within seconds. -/
+def syncFolioLibrary (photosDir : String) : IO (Except String String) := do
+  let dir ←
+    if !photosDir.isEmpty then pure photosDir
+    else
+      let home := (← IO.getEnv "HOME").getD ""
+      pure s!"{home}/Pictures/fuji"
+  let sock ← folioSocketPath
+  if !(← System.FilePath.pathExists sock) then
+    return .error "folio-photosd not running"
+  let impParams := "{\"path\":\"" ++ escapeJsonStr dir ++ "\",\"source\":\"fuji\"}"
+  match ← runCmd "folio-photos-cli" #["import_dir", impParams] with
+  | .error e => return .error s!"Folio import_dir failed: {e}"
+  | .ok _ =>
+    let _ ← runCmd "folio-photos-cli" #["sync_now", "{}"]
+    return .ok "Synced library to Folio Photos"
+
+/-- Open Folio Photos Desktop (optionally passing the tile's local file path). -/
+def openInFolio (tile? : Option PhotoTile) : IO (Except String String) := do
+  let args : Array String :=
+    match tile? with
+    | some t =>
+      if !t.filePath.isEmpty then #[t.filePath]
+      else #[]
+    | none => #[]
+  try
+    let _ ← IO.Process.spawn { cmd := "folio-photos-desktop", args := args }
+    let label := tile?.map (·.stem) |>.getD "library"
+    return .ok s!"Opened {label} in Folio Photos"
+  catch e =>
+    return .error s!"Could not launch folio-photos-desktop: {e}"
+
+/-- Safely offload local `.RAF` files that are SHA-256 verified in Backblaze B2. -/
+def offloadVerifiedRafs (dryRun : Bool) (stems : List String := []) : IO (Except String String) := do
+  let mut args : Array String := #["offload-rafs"]
+  if dryRun then args := args.push "--dry-run"
+  if !stems.isEmpty then
+    args := args ++ #["--only", ",".intercalate stems]
+  runCli args
+
+/-- Re-fetch an offloaded `.RAF` file from Backblaze B2 back into `~/Pictures/fuji`. -/
+def fetchRafFromB2 (filename : String) : IO (Except String String) := do
+  runCli #["fetch-raf", filename]
 
 end FujiDesktop

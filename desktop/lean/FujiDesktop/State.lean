@@ -52,6 +52,8 @@ structure PhotoTile where
   hasJpeg : Bool
   hasRaw : Bool
   archivedB2 : Bool
+  rawOffloaded : Bool := false
+  rawB2Name : String := ""
   recipeFilm : String := ""
   recipeText : String := ""
   exifText : String := ""
@@ -69,7 +71,9 @@ structure PhotoTile where
 
 def PhotoTile.badge (t : PhotoTile) : String :=
   if t.hasJpeg && t.hasRaw then "J+R"
+  else if t.hasJpeg && t.rawOffloaded then "J+☁R"
   else if t.hasRaw then "RAW"
+  else if t.rawOffloaded then "☁R"
   else ""
 
 structure RecipeGroup where
@@ -130,6 +134,10 @@ structure FujiState where
   b2Remote : String := ""
   archivedCount : Nat := 0
   totalFiles : Nat := 0
+  autoSyncEnabled : Bool := true
+  b2SyncBusy : Bool := false
+  offloadedRafsCount : Nat := 0
+  offloadableRafBytes : Nat := 0
   usbCameraName : String := ""
   bleCameraName : String := ""
   bleCameraAddr : String := ""
@@ -195,6 +203,7 @@ inductive UiEvent where
   | openViewer (id : Nat)
   | stepViewer (delta : Int)
   | toggleInspector
+  | toggleAutoSync
   | zoomBy (delta : Int)
   | escape
   deriving DecidableEq, Repr
@@ -271,6 +280,7 @@ def reduce (s : FujiState) (ev : UiEvent) : FujiState :=
           | some next => { s with viewerTileId := some next.id, viewerTexId := none, viewerTexKey := "" }
           | none => s
   | .toggleInspector => { s with inspectorOpen := !s.inspectorOpen }
+  | .toggleAutoSync => { s with autoSyncEnabled := !s.autoSyncEnabled }
   | .zoomBy delta =>
     let next : Int := Int.ofNat s.rowHeightPx + delta
     let clampedNat : Nat := if next < 0 then 0 else next.toNat

@@ -133,10 +133,13 @@ def initialLiveState (mode : ThemeMode) : FujiState :=
 inductive BgCommand where
   | refreshAll
   | scanCamera (transport : String)
-  | importCamera (transport : String) (format : ImportFormat) (latest : Option Nat) (onlyHandles : List Nat := [])
+  | importCamera (transport : String) (format : ImportFormat) (latest : Option Nat) (onlyHandles : List Nat := []) (autoSync : Bool := true) (photosDir : String := "") (b2Remote : String := "")
   | inspectPhoto (tileId : Nat) (path : String)
   | runBackup
-  | runArchiveB2 (dryRun : Bool)
+  | runArchiveB2 (dryRun : Bool) (photosDir : String := "")
+  | offloadVerifiedRafs (dryRun : Bool) (stems : List String := [])
+  | fetchRafFromB2 (filename : String)
+  | openInFolio (tile? : Option PhotoTile)
   | runCompare
   | runSpeedTest
   | stopTransfer
@@ -159,6 +162,7 @@ inductive BgUpdate where
   | systemTheme (mode : ThemeMode)
   | message (msg : String)
   | busyFlag (busy : Bool) (phase : String)
+  | b2Busy (busy : Bool)
   | thumbsLoaded
 
 private def loadRgbaIntoBank (bankRef : IO.Ref TwoTierImageBank) (path : String) (w h : Nat)
@@ -248,7 +252,7 @@ private def spawnCommand (cmd : BgCommand) (qRef : IO.Ref (Array BgUpdate))
             idleTicks := idleTicks + 1
             if idleTicks >= 4 then keepPolling := false
       if let .ok st ← fetchStatus then pushUpdate qRef notify (.status st)
-    | .importCamera tr fmt latest onlyHandles =>
+    | .importCamera tr fmt latest onlyHandles autoSync photosDir b2Remote =>
       let label :=
         if !onlyHandles.isEmpty then s!"Direct import ({onlyHandles.length} selected)…"
         else s!"Importing ({tr})…"
@@ -263,6 +267,23 @@ private def spawnCommand (cmd : BgCommand) (qRef : IO.Ref (Array BgUpdate))
         if let .ok rs ← fetchRecipes then
           let rsWithImg ← attachThumbsToRecipes bankRef rs
           pushUpdate qRef notify (.recipes rsWithImg)
+        if autoSync then
+          -- 1. Hand off to Folio Photos immediately so shots appear in Folio Desktop & Android within seconds
+          let _ ← syncFolioLibrary photosDir
+          -- 2. Archive new JPEG/RAF + SHA256SUMS to Backblaze B2 when configured
+          if !b2Remote.isEmpty then
+            pushUpdate qRef notify (.b2Busy true)
+            pushUpdate qRef notify (.message "Auto-syncing imported shots to Backblaze B2 & Folio…")
+            match ← triggerDaemonAction #["archive-b2"] with
+            | .ok b2Msg =>
+              pushUpdate qRef notify (.b2Busy false)
+              pushUpdate qRef notify (.message b2Msg.trimAscii.toString)
+              if let .ok lib ← fetchLibrary 5000 then
+                let withImg ← attachThumbsToTiles bankRef lib.tiles
+                pushUpdate qRef notify (.library { lib with tiles := withImg })
+            | .error err =>
+              pushUpdate qRef notify (.b2Busy false)
+              pushUpdate qRef notify (.message s!"B2 auto-sync: {err}")
       | .error err =>
         pushUpdate qRef notify (.busyFlag false "Stopped")
         pushUpdate qRef notify (.message s!"Import error: {err}")
@@ -281,16 +302,53 @@ private def spawnCommand (cmd : BgCommand) (qRef : IO.Ref (Array BgUpdate))
       | .error err =>
         pushUpdate qRef notify (.busyFlag false "Idle")
         pushUpdate qRef notify (.message s!"Backup error: {err}")
-    | .runArchiveB2 dry =>
-      pushUpdate qRef notify (.busyFlag true (if dry then "Checking B2 archive (dry-run)…" else "Archiving to B2…"))
+    | .runArchiveB2 dry photosDir =>
+      pushUpdate qRef notify (.b2Busy true)
+      pushUpdate qRef notify (.message (if dry then "Checking B2 archive (dry-run)…" else "Syncing library to Backblaze B2 & Folio…"))
+      if !dry then
+        let _ ← syncFolioLibrary photosDir
       let args := if dry then #["archive-b2", "--dry-run"] else #["archive-b2"]
       match ← triggerDaemonAction args with
       | .ok msg =>
-        pushUpdate qRef notify (.busyFlag false "Idle")
+        pushUpdate qRef notify (.b2Busy false)
         pushUpdate qRef notify (.message msg.trimAscii.toString)
+        if !dry then
+          if let .ok lib ← fetchLibrary 5000 then
+            let withImg ← attachThumbsToTiles bankRef lib.tiles
+            pushUpdate qRef notify (.library { lib with tiles := withImg })
       | .error err =>
-        pushUpdate qRef notify (.busyFlag false "Idle")
+        pushUpdate qRef notify (.b2Busy false)
         pushUpdate qRef notify (.message s!"B2: {err}")
+    | .offloadVerifiedRafs dry stems =>
+      pushUpdate qRef notify (.b2Busy true)
+      pushUpdate qRef notify (.message "Verifying B2 SHA-256 before freeing local RAFs…")
+      match ← offloadVerifiedRafs dry stems with
+      | .ok msg =>
+        pushUpdate qRef notify (.b2Busy false)
+        pushUpdate qRef notify (.message msg.trimAscii.toString)
+        if let .ok lib ← fetchLibrary 5000 then
+          let withImg ← attachThumbsToTiles bankRef lib.tiles
+          pushUpdate qRef notify (.library { lib with tiles := withImg })
+      | .error err =>
+        pushUpdate qRef notify (.b2Busy false)
+        pushUpdate qRef notify (.message s!"RAF offload: {err}")
+    | .fetchRafFromB2 filename =>
+      pushUpdate qRef notify (.b2Busy true)
+      pushUpdate qRef notify (.message s!"Downloading {filename} from Backblaze B2…")
+      match ← fetchRafFromB2 filename with
+      | .ok msg =>
+        pushUpdate qRef notify (.b2Busy false)
+        pushUpdate qRef notify (.message msg.trimAscii.toString)
+        if let .ok lib ← fetchLibrary 5000 then
+          let withImg ← attachThumbsToTiles bankRef lib.tiles
+          pushUpdate qRef notify (.library { lib with tiles := withImg })
+      | .error err =>
+        pushUpdate qRef notify (.b2Busy false)
+        pushUpdate qRef notify (.message s!"Fetch RAF: {err}")
+    | .openInFolio tile? =>
+      match ← openInFolio tile? with
+      | .ok msg => pushUpdate qRef notify (.message msg)
+      | .error err => pushUpdate qRef notify (.message s!"Folio: {err}")
     | .runCompare =>
       pushUpdate qRef notify (.busyFlag true "Running VirtualBody fault compare…")
       match ← triggerDaemonAction #["compare"] with
@@ -365,6 +423,8 @@ private def applyUpdate (st : FujiState) (u : BgUpdate) : FujiState :=
       photosDir := if l.photosDir.isEmpty then st.photosDir else l.photosDir
       totalFiles := l.totalFiles
       archivedCount := l.archivedCount
+      offloadedRafsCount := l.offloadedRafs
+      offloadableRafBytes := l.offloadableRafBytes
       importedTiles := tilesWithLikes
       statusMessage := s!"Loaded {l.tiles.length} shots from library" }
   | .recipes rs => { st with recipes := rs }
@@ -402,6 +462,8 @@ private def applyUpdate (st : FujiState) (u : BgUpdate) : FujiState :=
   | .message m => { st with statusMessage := m }
   | .busyFlag busy ph =>
     { st with camera := { st.camera with busy := busy, phase := ph }, statusMessage := ph }
+  | .b2Busy busy =>
+    { st with b2SyncBusy := busy }
   | .thumbsLoaded => st
 
 private structure GridCacheEntry where
@@ -449,10 +511,18 @@ private structure SidebarCacheEntry where
   impLen : Nat := 0
   recLen : Nat := 0
   bakLen : Nat := 0
+  autoSyncEnabled : Bool := true
+  b2SyncBusy : Bool := false
+  b2Remote : String := ""
+  archivedCount : Nat := 0
+  unarchCount : Nat := 0
+  offloadedRafsCount : Nat := 0
+  offloadableRafBytes : Nat := 0
   rows : Array SidebarRow := #[]
 
 private def getOrComputeSidebarRows (cacheRef : IO.Ref SidebarCacheEntry) (st : FujiState) :
     IO (Array SidebarRow) := do
+  let unarchCount := (st.importedTiles.filter (fun t => !t.archivedB2)).length
   let cur ← cacheRef.get
   if !cur.rows.isEmpty &&
      cur.usbName == st.usbCameraName && cur.bleName == st.bleCameraName &&
@@ -460,7 +530,11 @@ private def getOrComputeSidebarRows (cacheRef : IO.Ref SidebarCacheEntry) (st : 
      cur.busy == st.camera.busy && cur.doneCount == st.camera.doneCount &&
      cur.totalCount == st.camera.totalCount && cur.batteryPct == st.camera.batteryPct &&
      cur.camLen == st.cameraTiles.length && cur.impLen == st.importedTiles.length &&
-     cur.recLen == st.recipes.length && cur.bakLen == st.backups.length then
+     cur.recLen == st.recipes.length && cur.bakLen == st.backups.length &&
+     cur.autoSyncEnabled == st.autoSyncEnabled && cur.b2SyncBusy == st.b2SyncBusy &&
+     cur.b2Remote == st.b2Remote && cur.archivedCount == st.archivedCount &&
+     cur.unarchCount == unarchCount && cur.offloadedRafsCount == st.offloadedRafsCount &&
+     cur.offloadableRafBytes == st.offloadableRafBytes then
     return cur.rows
   let rows := Ui.buildFujiSidebarRows st
   cacheRef.set {
@@ -469,7 +543,11 @@ private def getOrComputeSidebarRows (cacheRef : IO.Ref SidebarCacheEntry) (st : 
     busy := st.camera.busy, doneCount := st.camera.doneCount,
     totalCount := st.camera.totalCount, batteryPct := st.camera.batteryPct,
     camLen := st.cameraTiles.length, impLen := st.importedTiles.length,
-    recLen := st.recipes.length, bakLen := st.backups.length, rows := rows
+    recLen := st.recipes.length, bakLen := st.backups.length,
+    autoSyncEnabled := st.autoSyncEnabled, b2SyncBusy := st.b2SyncBusy,
+    b2Remote := st.b2Remote, archivedCount := st.archivedCount,
+    unarchCount := unarchCount, offloadedRafsCount := st.offloadedRafsCount,
+    offloadableRafBytes := st.offloadableRafBytes, rows := rows
   }
   return rows
 
@@ -485,6 +563,8 @@ private structure LiveModel where
   pinchActive : Bool := false
   pinchStartRowHeight : Nat := 190
   lastScrollYSub : SubPx := 0
+  startupAutoSyncDone : Bool := false
+  lastAutoSyncMs : Nat := 0
   lastSpinnerMs : Nat := 0
   spinnerPhase : Nat := 0
   currentImages : ImageStore := #[]
@@ -530,7 +610,7 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       if !selHandles.isEmpty then s!"Direct import ({selHandles.length} selected · {s.format.label})…"
       else s!"Starting full import ({s.format.label})…"
     let s1 := reduce { s with statusMessage := msg, previewRunning := false } .clearSelection
-    withCmd s1 (.importCamera "auto" s.format none selHandles)
+    withCmd s1 (.importCamera "auto" s.format none selHandles s.autoSyncEnabled s.photosDir s.b2Remote)
 
   let toggleViewerLike (s : FujiState) : LiveModel × Damage :=
     match s.viewerTileId.bind (fun vid => (activeTiles s).find? (fun t => t.id == vid)) with
@@ -553,7 +633,14 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
     else if it.id == "page:recipes" then onlyUi (reduce s (.switchPage .recipes))
     else if it.id == "page:backup" then onlyUi (reduce s (.switchPage .backup))
     else if it.id == "page:diag" then onlyUi (reduce s (.switchPage .diagnostics))
-    else if it.id == "cmd:b2" then withCmd s (.runArchiveB2 true)
+    else if it.id == "cmd:b2" then withCmd s (.runArchiveB2 false s.photosDir)
+    else if it.id == "cmd:b2Dry" then withCmd s (.runArchiveB2 true s.photosDir)
+    else if it.id == "cmd:offloadRafs" then withCmd s (.offloadVerifiedRafs false [])
+    else if it.id == "cmd:toggleAutoSync" then onlyUi (reduce s .toggleAutoSync)
+    else if it.id == "cmd:openFolio" then
+      let sel? := s.selection.primary.orElse (fun _ => s.selection.selected.head?)
+        |>.bind (fun tid => (activeTiles s).find? (·.id == tid))
+      withCmd s (.openInFolio sel?)
     else if it.id == "cmd:refresh" then withCmd { s with statusMessage := "Refreshing…" } .refreshAll
     else if it.id.startsWith "open:" then
       match (it.id.drop 5).toString.toNat? with
@@ -581,6 +668,10 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       match s.selection.primary.orElse (fun _ => s.selection.selected.head?) with
       | some tid => openTile s tid
       | none => onlyUi s
+    else if it.id == "ctx:openFolio" then
+      let sel? := s.selection.primary.orElse (fun _ => s.selection.selected.head?)
+        |>.bind (fun tid => (activeTiles s).find? (·.id == tid))
+      withCmd s (.openInFolio sel?)
     else if it.id == "ctx:openFolder" then
       openTileFolder s none
     else if it.id == "ctx:like" then
@@ -590,7 +681,18 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       withCmds s1 cmds
     else if it.id == "ctx:scanUsb" then withCmd s (.scanCamera "usb")
     else if it.id == "ctx:bleWifi" then withCmd s (.scanCamera "ble-wifi")
-    else if it.id == "ctx:b2" then withCmd s (.runArchiveB2 true)
+    else if it.id == "ctx:b2" then withCmd s (.runArchiveB2 false s.photosDir)
+    else if it.id == "ctx:offloadRaf" then
+      let stems := ((activeTiles s).filter (fun t => s.selection.isSelected t.id && t.hasRaw && t.archivedB2)).map (·.stem)
+      withCmd s (.offloadVerifiedRafs false stems)
+    else if it.id == "ctx:fetchRaf" then
+      let target? := s.selection.primary.orElse (fun _ => s.selection.selected.head?)
+        |>.bind (fun tid => (activeTiles s).find? (·.id == tid))
+      match target? with
+      | some t =>
+        let fname := if !t.rawB2Name.isEmpty then t.rawB2Name else s!"{t.stem}.RAF"
+        withCmd s (.fetchRafFromB2 fname)
+      | none => onlyUi s
     else onlyUi s
 
   match ev with
@@ -670,7 +772,11 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       else
         withCmd { st with previewRunning := false } .stopTransfer
     else if eid == Ui.idBtnArchiveB2 then
-      withCmd st (.runArchiveB2 true)
+      withCmd st (.runArchiveB2 false st.photosDir)
+    else if eid == Ui.idBtnAutoSync then
+      onlyUi (reduce st .toggleAutoSync)
+    else if eid == Ui.idBtnOffloadRafs then
+      withCmd st (.offloadVerifiedRafs false [])
     else if eid == Ui.idBtnRefresh then
       withCmd { st with statusMessage := "Refreshing…" } .refreshAll
     else if eid == Ui.idBtnBackupRun then
@@ -685,6 +791,12 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       onlyUi (reduce st .toggleInspector)
     else if eid == Ui.idViewerOpenFolder then
       openTileFolder st st.viewerTileId
+    else if eid == Ui.idViewerFetchRaf then
+      match st.viewerTileId.bind (fun vid => (activeTiles st).find? (·.id == vid)) with
+      | some t =>
+        let fname := if !t.rawB2Name.isEmpty then t.rawB2Name else s!"{t.stem}.RAF"
+        withCmd st (.fetchRafFromB2 fname)
+      | none => (m, none)
     else if eid == Ui.idViewerLike then
       toggleViewerLike st
     else if eid == Ui.idViewerPrev then
@@ -922,6 +1034,8 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
         toggleViewerLike st
       else if sym == 0x6F || sym == 0x4F then
         openTileFolder st st.viewerTileId
+      else if (sym == 0x61 || sym == 0x41) && !hasSuperOrCtrl && st.viewerTileId.isNone then
+        withCmd st (.runArchiveB2 false st.photosDir)
       else if hasSuperOrCtrl && (sym == 0x62 || sym == 0x42) then
         onlyUi (reduce st .toggleSidebar)
       else if sym == 0x74 || sym == 0x54 then
@@ -1053,8 +1167,20 @@ def runSelfTest : IO UInt32 := do
     IO.eprintln "FAIL: firstVisibleTileIdx bounds check failed"
     return 1
   let cmCheck := Ui.buildFujiContextMenu s0 100 100
-  if !cmCheck.items.any (·.id == "ctx:openFolder") then
-    IO.eprintln "FAIL: context menu missing ctx:openFolder (Open in File Explorer)"
+  if !cmCheck.items.any (·.id == "ctx:openFolder") || !cmCheck.items.any (·.id == "ctx:openFolio") ||
+     !cmCheck.items.any (·.id == "ctx:b2") then
+    IO.eprintln "FAIL: context menu missing ctx:openFolder / ctx:openFolio / ctx:b2"
+    return 1
+  if !s0.autoSyncEnabled || (reduce s0 .toggleAutoSync).autoSyncEnabled then
+    IO.eprintln "FAIL: autoSyncEnabled default/toggle check failed"
+    return 1
+  let offTile : PhotoTile := { id := 999, stem := "DSCF9999", widthPx := 6000, heightPx := 4000, hasJpeg := true, hasRaw := false, archivedB2 := true, rawOffloaded := true, rawB2Name := "DSCF9999.RAF" }
+  if offTile.badge != "J+☁R" then
+    IO.eprintln s!"FAIL: offloaded RAF badge expected J+☁R, got {offTile.badge}"
+    return 1
+  let sOff := { s0 with tab := .imported, importedTiles := [offTile], selection := ({} : SelectionState Nat).plainClick 999 }
+  if !(Ui.buildFujiContextMenu sOff 100 100).items.any (·.id == "ctx:fetchRaf") then
+    IO.eprintln "FAIL: offloaded RAF context menu missing ctx:fetchRaf"
     return 1
   let (mPinch0, _) := handleEvent rt { ui := s0 } (.pinchBegin (600 * 64) (400 * 64) 2)
   let (mPinch1, pinchDmg) := handleEvent rt mPinch0 (.pinchUpdate (600 * 64) (400 * 64) 0 0 384 0)
@@ -1214,10 +1340,18 @@ def main (args : List String) : IO UInt32 := do
           let curSbOp := model.ui.sidebarScrollbar.opacity (sLim > 0) nowMs sDrag
           if curGridOp != prevGridOp || curSbOp != prevSbOp then
             dmg := some rt.viewportDeviceRect
-          if model.ui.camera.busy && rt.windowFocused && model.ui.sidebarOpen && model.ui.viewerTileId.isNone then
+          if (model.ui.camera.busy || model.ui.b2SyncBusy) && rt.windowFocused && model.ui.sidebarOpen && model.ui.viewerTileId.isNone then
             if nowMs >= model.lastSpinnerMs + 83 then
               model := { model with spinnerPhase := (model.spinnerPhase + 5) % 60, lastSpinnerMs := nowMs }
               dmg := some rt.viewportDeviceRect
+          -- Startup + periodic (10 min) Auto-Sync catch-up for unarchived local photos
+          if model.ui.autoSyncEnabled && !model.ui.b2Remote.isEmpty && !model.ui.b2SyncBusy && !model.ui.camera.busy && !model.ui.importedTiles.isEmpty then
+            let dueStartup := !model.startupAutoSyncDone
+            let duePeriodic := model.lastAutoSyncMs > 0 && nowMs >= model.lastAutoSyncMs + 600000
+            if dueStartup || duePeriodic then
+              model := { model with startupAutoSyncDone := true, lastAutoSyncMs := nowMs }
+              if model.ui.importedTiles.any (fun t => !t.archivedB2) then
+                model := { model with pendingCmds := model.pendingCmds ++ [.runArchiveB2 false model.ui.photosDir] }
           -- On-demand viewport + directional thumbnail prefetching (fixes 64-tile cap on large rolls!)
           if model.ui.page == .photos && model.ui.viewerTileId.isNone then
             let busy ← thumbBatchInFlight.get
@@ -1275,7 +1409,7 @@ def main (args : List String) : IO UInt32 := do
           let st := m.ui
           let gDrag := rt.activeScrollbarDrag.any (·.regionId == Ui.idGridScroll)
           let sDrag := rt.activeScrollbarDrag.any (·.regionId == sidebarScrollId)
-          let spinVis := st.camera.busy && rt.windowFocused && st.sidebarOpen && st.viewerTileId.isNone
+          let spinVis := (st.camera.busy || st.b2SyncBusy) && rt.windowFocused && st.sidebarOpen && st.viewerTileId.isNone
           spinVis || st.gridScroll.coasting || st.sidebarScroll.coasting ||
           st.gridScrollbar.needsAnimationTick (m.gridLimitSub > 0) st.nowMs gDrag ||
           st.sidebarScrollbar.needsAnimationTick (m.sidebarLimitSub > 0) st.nowMs sDrag)
