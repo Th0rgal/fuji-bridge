@@ -140,6 +140,8 @@ inductive BgCommand where
   | offloadVerifiedRafs (dryRun : Bool) (stems : List String := [])
   | fetchRafFromB2 (filename : String)
   | openInFolio (tile? : Option PhotoTile)
+  | persistSettings (autoSync : Option Bool) (fmt : Option ImportFormat)
+  | pollStatusOnly
   | runCompare
   | runSpeedTest
   | stopTransfer
@@ -349,6 +351,11 @@ private def spawnCommand (cmd : BgCommand) (qRef : IO.Ref (Array BgUpdate))
       match ← openInFolio tile? with
       | .ok msg => pushUpdate qRef notify (.message msg)
       | .error err => pushUpdate qRef notify (.message s!"Folio: {err}")
+    | .persistSettings autoSync fmt =>
+      persistDaemonSettings autoSync fmt
+    | .pollStatusOnly =>
+      if let .ok st ← fetchStatus then
+        pushUpdate qRef notify (.status st)
     | .runCompare =>
       pushUpdate qRef notify (.busyFlag true "Running VirtualBody fault compare…")
       match ← triggerDaemonAction #["compare"] with
@@ -403,6 +410,13 @@ private def applyUpdate (st : FujiState) (u : BgUpdate) : FujiState :=
       daemonOnline := s.online
       photosDir := if s.photosDir.isEmpty then st.photosDir else s.photosDir
       b2Remote := s.b2Remote
+      autoSyncEnabled := s.autoSync
+      format := ImportFormat.fromCliArg s.importFormat
+      b2SyncBusy := s.b2Syncing || st.b2SyncBusy
+      b2Done := s.b2Done
+      b2Total := s.b2Total
+      b2SpeedMbpsX10 := s.b2SpeedMbpsX10
+      b2LastError := s.b2LastError
       usbCameraName := s.usbName
       bleCameraName := s.bleName
       bleCameraAddr := s.bleAddr
@@ -636,7 +650,9 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
     else if it.id == "cmd:b2" then withCmd s (.runArchiveB2 false s.photosDir)
     else if it.id == "cmd:b2Dry" then withCmd s (.runArchiveB2 true s.photosDir)
     else if it.id == "cmd:offloadRafs" then withCmd s (.offloadVerifiedRafs false [])
-    else if it.id == "cmd:toggleAutoSync" then onlyUi (reduce s .toggleAutoSync)
+    else if it.id == "cmd:toggleAutoSync" then
+      let s1 := reduce s .toggleAutoSync
+      withCmd s1 (.persistSettings (some s1.autoSyncEnabled) none)
     else if it.id == "cmd:openFolio" then
       let sel? := s.selection.primary.orElse (fun _ => s.selection.selected.head?)
         |>.bind (fun tid => (activeTiles s).find? (·.id == tid))
@@ -741,11 +757,24 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
     else if eid == Ui.idFilterUnarch then
       onlyUi (reduce st (.setFilter .unarchivedB2))
     else if eid == Ui.idFmtJpg then
-      onlyUi (reduce st (.setFormat .jpgOnly))
+      withCmd (reduce st (.setFormat .jpgOnly)) (.persistSettings none (some .jpgOnly))
     else if eid == Ui.idFmtJpgRaw then
-      onlyUi (reduce st (.setFormat .jpgAndRaw))
+      withCmd (reduce st (.setFormat .jpgAndRaw)) (.persistSettings none (some .jpgAndRaw))
     else if eid == Ui.idFmtRaw then
-      onlyUi (reduce st (.setFormat .rawOnly))
+      withCmd (reduce st (.setFormat .rawOnly)) (.persistSettings none (some .rawOnly))
+    else if eid == Ui.idBtnCycleFmt then
+      let nextFmt := st.format.cycle
+      withCmd (reduce st (.setFormat nextFmt)) (.persistSettings none (some nextFmt))
+    else if eid == Ui.idBtnOpenFolio || eid == Ui.idViewerOpenFolio then
+      let target? :=
+        st.viewerTileId.orElse (fun _ => st.selection.primary.orElse (fun _ => st.selection.selected.head?))
+          |>.bind (fun tid => (activeTiles st).find? (·.id == tid))
+      withCmd st (.openInFolio target?)
+    else if eid == Ui.idBatchStar then
+      let targets := (activeTiles st).filter (fun t => st.selection.isSelected t.id)
+      let s1 := targets.foldl (fun acc t => reduce acc (.toggleLike t.stem)) st
+      let cmds := targets.map fun t => BgCommand.toggleFolioLike t (s1.likedStems.contains t.stem.toUpper)
+      withCmds s1 cmds
     else if eid == Ui.idBtnTheme then
       onlyUi (reduce st .toggleTheme)
     else if eid == Ui.idBtnZoomIn then
@@ -774,7 +803,8 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
     else if eid == Ui.idBtnArchiveB2 then
       withCmd st (.runArchiveB2 false st.photosDir)
     else if eid == Ui.idBtnAutoSync then
-      onlyUi (reduce st .toggleAutoSync)
+      let s1 := reduce st .toggleAutoSync
+      withCmd s1 (.persistSettings (some s1.autoSyncEnabled) none)
     else if eid == Ui.idBtnOffloadRafs then
       withCmd st (.offloadVerifiedRafs false [])
     else if eid == Ui.idBtnRefresh then
@@ -1344,14 +1374,10 @@ def main (args : List String) : IO UInt32 := do
             if nowMs >= model.lastSpinnerMs + 83 then
               model := { model with spinnerPhase := (model.spinnerPhase + 5) % 60, lastSpinnerMs := nowMs }
               dmg := some rt.viewportDeviceRect
-          -- Startup + periodic (10 min) Auto-Sync catch-up for unarchived local photos
-          if model.ui.autoSyncEnabled && !model.ui.b2Remote.isEmpty && !model.ui.b2SyncBusy && !model.ui.camera.busy && !model.ui.importedTiles.isEmpty then
-            let dueStartup := !model.startupAutoSyncDone
-            let duePeriodic := model.lastAutoSyncMs > 0 && nowMs >= model.lastAutoSyncMs + 600000
-            if dueStartup || duePeriodic then
-              model := { model with startupAutoSyncDone := true, lastAutoSyncMs := nowMs }
-              if model.ui.importedTiles.any (fun t => !t.archivedB2) then
-                model := { model with pendingCmds := model.pendingCmds ++ [.runArchiveB2 false model.ui.photosDir] }
+          -- Periodic lightweight status poll (USB camera arrival + live daemon B2 upload progress)
+          let pollIntervalMs : Nat := if model.ui.b2SyncBusy then 1200 else 5000
+          if nowMs >= model.lastAutoSyncMs + pollIntervalMs then
+            model := { model with lastAutoSyncMs := nowMs, pendingCmds := model.pendingCmds ++ [.pollStatusOnly] }
           -- On-demand viewport + directional thumbnail prefetching (fixes 64-tile cap on large rolls!)
           if model.ui.page == .photos && model.ui.viewerTileId.isNone then
             let busy ← thumbBatchInFlight.get

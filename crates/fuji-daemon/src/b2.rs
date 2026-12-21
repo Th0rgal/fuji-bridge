@@ -71,6 +71,23 @@ pub struct FolioSyncSummary {
     pub invoked: bool,
     pub ok: bool,
     pub message: String,
+    pub reconciled_to_folio: usize,
+    pub reconciled_from_folio: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DaemonSettings {
+    pub auto_sync: bool,
+    pub import_format: String,
+}
+
+impl Default for DaemonSettings {
+    fn default() -> Self {
+        Self {
+            auto_sync: true,
+            import_format: "jpg-raw".to_string(),
+        }
+    }
 }
 
 /// Local SQLite index for SHA-256 digests, parsed Fujifilm recipes, and Backblaze B2 archive status.
@@ -103,6 +120,12 @@ impl PhotoIndex {
             "ALTER TABLE photos ADD COLUMN offloaded_local INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS settings (
+               key TEXT PRIMARY KEY,
+               value TEXT NOT NULL
+             );",
+        )?;
         Ok(Self { conn })
     }
 
@@ -200,6 +223,60 @@ impl PhotoIndex {
             recipe_film,
             recipe_signature,
         })
+    }
+
+    pub fn get_settings(&self) -> DaemonSettings {
+        let mut s = DaemonSettings::default();
+        if let Ok(v) = self.conn.query_row(
+            "SELECT value FROM settings WHERE key = 'auto_sync'",
+            [],
+            |r| r.get::<_, String>(0),
+        ) {
+            s.auto_sync = v != "0" && v != "false";
+        }
+        if let Ok(v) = self.conn.query_row(
+            "SELECT value FROM settings WHERE key = 'import_format'",
+            [],
+            |r| r.get::<_, String>(0),
+        ) && matches!(v.as_str(), "jpg" | "jpg-raw" | "raw")
+        {
+            s.import_format = v;
+        }
+        s
+    }
+
+    pub fn set_settings(
+        &self,
+        auto_sync: Option<bool>,
+        import_format: Option<&str>,
+    ) -> Result<DaemonSettings, ArchiveError> {
+        if let Some(v) = auto_sync {
+            self.conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('auto_sync', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![if v { "1" } else { "0" }],
+            )?;
+        }
+        if let Some(fmt) = import_format
+            && matches!(fmt, "jpg" | "jpg-raw" | "raw")
+        {
+            self.conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('import_format', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![fmt],
+            )?;
+        }
+        Ok(self.get_settings())
+    }
+
+    pub fn mark_archived_by_stem(&self, stem: &str, remote: &str) -> Result<usize, ArchiveError> {
+        let prefix = format!("{}.%", stem.to_ascii_uppercase());
+        let n = self.conn.execute(
+            "UPDATE photos SET archived_b2 = 1, archived_remote = COALESCE(archived_remote, ?2)
+             WHERE UPPER(name) LIKE ?1 AND archived_b2 = 0",
+            params![prefix, remote],
+        )?;
+        Ok(n)
     }
 
     pub fn mark_archived(&self, name: &str, remote: &str) -> Result<(), ArchiveError> {
@@ -361,6 +438,19 @@ impl B2Archiver {
         remote: Option<&str>,
         dry_run: bool,
     ) -> Result<ArchiveSummary, ArchiveError> {
+        Self::archive_with_progress(photos_dir, cache_dir, remote, dry_run, |_, _, _| {})
+    }
+
+    pub fn archive_with_progress<F>(
+        photos_dir: &Path,
+        cache_dir: &Path,
+        remote: Option<&str>,
+        dry_run: bool,
+        mut on_progress: F,
+    ) -> Result<ArchiveSummary, ArchiveError>
+    where
+        F: FnMut(usize, usize, f64),
+    {
         let remote = remote
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -388,9 +478,13 @@ impl B2Archiver {
             }
         }
 
+        let total_to_upload = to_upload.len();
+        let started = std::time::Instant::now();
         let mut uploaded = 0usize;
         let mut uploaded_bytes = 0u64;
         let mut uploaded_names = Vec::new();
+
+        on_progress(0, total_to_upload, 0.0);
 
         for photo in &to_upload {
             uploaded_names.push(photo.name.clone());
@@ -411,6 +505,8 @@ impl B2Archiver {
             }
             uploaded += 1;
             uploaded_bytes += photo.size;
+            let elapsed = started.elapsed().as_secs_f64().max(0.05);
+            on_progress(uploaded, total_to_upload, uploaded_bytes as f64 / elapsed);
         }
 
         let manifest_name = if !to_upload.is_empty() {
@@ -767,19 +863,89 @@ impl FolioHandoff {
                     invoked: true,
                     ok: true,
                     message: format!("Synced {} to Folio Photos", dir_str),
+                    reconciled_to_folio: 0,
+                    reconciled_from_folio: 0,
                 }
             }
             Ok(out) => FolioSyncSummary {
                 invoked: true,
                 ok: false,
                 message: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                reconciled_to_folio: 0,
+                reconciled_from_folio: 0,
             },
             Err(e) => FolioSyncSummary {
                 invoked: false,
                 ok: false,
                 message: format!("folio-photos-cli unavailable: {e}"),
+                reconciled_to_folio: 0,
+                reconciled_from_folio: 0,
             },
         }
+    }
+
+    /// Bidirectional B2 status reconciliation between `fuji-bridged` and `folio-photosd`:
+    /// pushes archived Fuji items to Folio (`reconcile_b2`) and marks any stems Folio already
+    /// archived in B2 back into `fuji-bridged`'s SQLite index.
+    pub fn reconcile_b2(
+        photos_dir: &Path,
+        cache_dir: &Path,
+        remote: Option<&str>,
+    ) -> FolioSyncSummary {
+        let mut base = Self::sync_dir(photos_dir);
+        if !base.ok {
+            return base;
+        }
+        let Ok(index) = PhotoIndex::open(cache_dir) else {
+            return base;
+        };
+        let indexed = index.scan_directory(photos_dir).unwrap_or_default();
+        let remote_str = remote.unwrap_or("b2:th0rgal-archives/pictures/fuji");
+        let b2_prefix = remote_str
+            .split_once(':')
+            .map(|(_, rest)| {
+                rest.split_once('/')
+                    .map(|(_, p)| p.trim_end_matches('/'))
+                    .unwrap_or("pictures/fuji")
+            })
+            .unwrap_or("pictures/fuji");
+        let items: Vec<serde_json::Value> = indexed
+            .iter()
+            .filter(|p| p.archived_b2)
+            .map(|p| {
+                let stem = Path::new(&p.name)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                serde_json::json!({
+                    "sha256": p.sha256,
+                    "stem": stem,
+                    "b2_key": format!("{b2_prefix}/{}", p.name),
+                })
+            })
+            .collect();
+        let params = serde_json::json!({ "items": items }).to_string();
+        if let Ok(out) = Command::new("folio-photos-cli")
+            .args(["reconcile_b2", &params])
+            .output()
+            && out.status.success()
+            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
+        {
+            base.reconciled_to_folio = val
+                .get("updated")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            if let Some(stems) = val.get("archived_stems").and_then(|v| v.as_array()) {
+                let mut from_folio = 0usize;
+                for st in stems.iter().filter_map(|v| v.as_str()) {
+                    if let Ok(n) = index.mark_archived_by_stem(st, remote_str) {
+                        from_folio += n;
+                    }
+                }
+                base.reconciled_from_folio = from_folio;
+            }
+        }
+        base
     }
 }
 

@@ -142,7 +142,7 @@ theorem firstVisibleTileIdx_le_size (tiles : Array PlacedTile) (minBottomY : Int
 theorem toggleAutoSync_involution (s : FujiState) :
     reduce (reduce s .toggleAutoSync) .toggleAutoSync = s := by
   cases s with
-  | mk _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ =>
+  | mk _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ =>
     simp [reduce]
 
 /-- Negative mutant witness: an unclamped zoom `h + 1000` violates `<= maxRowHeightPx`. -/

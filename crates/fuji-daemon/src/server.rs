@@ -14,7 +14,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, Notify};
 
-use crate::b2::{B2Archiver, FolioHandoff, PhotoIndex};
+use crate::b2::{B2Archiver, DaemonSettings, FolioHandoff, PhotoIndex};
 use crate::ble_linux::{BleCameraInfo, LinuxBluezGatt, scan_ble_cameras};
 use crate::config::Config;
 use crate::thumbs::{DecodedImage, ThumbStore};
@@ -49,6 +49,13 @@ pub struct StatusSnapshot {
     pub photos_dir: String,
     pub b2_remote: Option<String>,
     pub progress: Option<LiveProgress>,
+    pub auto_sync: bool,
+    pub import_format: String,
+    pub b2_syncing: bool,
+    pub b2_done: usize,
+    pub b2_total: usize,
+    pub b2_speed_mbps_x10: u64,
+    pub b2_last_error: Option<String>,
 }
 
 struct DaemonState {
@@ -62,6 +69,11 @@ struct DaemonState {
     last_card_photos: Vec<CardPhoto>,
     live_card_thumbs: HashMap<u32, DecodedImage>,
     last_report_stamp: Option<String>,
+    b2_syncing: bool,
+    b2_done: usize,
+    b2_total: usize,
+    b2_speed_mbps_x10: u64,
+    b2_last_error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -69,6 +81,7 @@ pub struct FujiDaemon {
     pub config: Config,
     state: Arc<Mutex<DaemonState>>,
     idle_notify: Arc<Notify>,
+    sync_notify: Arc<Notify>,
 }
 
 impl FujiDaemon {
@@ -86,9 +99,62 @@ impl FujiDaemon {
                 last_card_photos: Vec::new(),
                 live_card_thumbs: HashMap::new(),
                 last_report_stamp: None,
+                b2_syncing: false,
+                b2_done: 0,
+                b2_total: 0,
+                b2_speed_mbps_x10: 0,
+                b2_last_error: None,
             })),
             idle_notify: Arc::new(Notify::new()),
+            sync_notify: Arc::new(Notify::new()),
         }
+    }
+
+    /// Spawn the daemon-owned background auto-sync worker with exponential backoff retry so
+    /// imports finish uploading to Backblaze B2 and indexing into Folio even after the GUI closes.
+    pub fn start_background_tasks(self: &Arc<Self>) {
+        let daemon = self.clone();
+        tokio::spawn(async move {
+            let mut backoff_secs: u64 = 60;
+            // Initial short settle delay after daemon startup
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            loop {
+                let settings = PhotoIndex::open(&daemon.config.cache_dir)
+                    .map(|idx| idx.get_settings())
+                    .unwrap_or_default();
+                let has_remote = daemon
+                    .config
+                    .b2_remote
+                    .as_deref()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+                if settings.auto_sync && has_remote {
+                    let needs_work = PhotoIndex::open(&daemon.config.cache_dir)
+                        .and_then(|idx| idx.scan_directory(&daemon.config.photos_dir))
+                        .map(|files| files.iter().any(|p| !p.archived_b2))
+                        .unwrap_or(false);
+                    if needs_work {
+                        match daemon.run_b2_archive_tracked(false, None).await {
+                            Ok(_) => {
+                                backoff_secs = 60;
+                            }
+                            Err(e) => {
+                                tracing::warn!("background B2 auto-sync failed (retry in {backoff_secs}s): {e}");
+                                backoff_secs = (backoff_secs * 2).min(600);
+                            }
+                        }
+                    } else {
+                        backoff_secs = 60;
+                    }
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                    _ = daemon.sync_notify.notified() => {
+                        backoff_secs = 60;
+                    }
+                }
+            }
+        });
     }
 
     pub async fn run_unix_server(self: Arc<Self>) -> std::io::Result<()> {
@@ -144,8 +210,10 @@ impl FujiDaemon {
             "card_previews" => self.rpc_card_previews().await,
             "import" => self.rpc_transfer(req.params, false).await,
             "delete" => self.rpc_delete(req.params).await,
-            "archive_b2" => self.rpc_archive_b2(req.params),
+            "archive_b2" => self.rpc_archive_b2(req.params).await,
             "sync_folio" => self.rpc_sync_folio(),
+            "get_settings" => self.rpc_get_settings(),
+            "set_settings" => self.rpc_set_settings(req.params),
             "offload_rafs" => self.rpc_offload_rafs(req.params),
             "fetch_raf" => self.rpc_fetch_raf(req.params),
             "decode_thumb" => self.rpc_decode_thumb(req.params),
@@ -173,6 +241,9 @@ impl FujiDaemon {
     async fn rpc_status(&self) -> Result<serde_json::Value, String> {
         let usb_cameras = list_usb_cameras();
         let ble_cameras = scan_ble_cameras(Duration::ZERO).await.unwrap_or_default();
+        let settings = PhotoIndex::open(&self.config.cache_dir)
+            .map(|idx| idx.get_settings())
+            .unwrap_or_default();
         let st = self.state.lock().await;
         let snap = StatusSnapshot {
             busy: st.busy,
@@ -184,6 +255,13 @@ impl FujiDaemon {
             photos_dir: self.config.photos_dir.display().to_string(),
             b2_remote: self.config.b2_remote.clone(),
             progress: st.last_progress.clone(),
+            auto_sync: settings.auto_sync,
+            import_format: settings.import_format,
+            b2_syncing: st.b2_syncing,
+            b2_done: st.b2_done,
+            b2_total: st.b2_total,
+            b2_speed_mbps_x10: st.b2_speed_mbps_x10,
+            b2_last_error: st.b2_last_error.clone(),
         };
         serde_json::to_value(snap).map_err(|e| e.to_string())
     }
@@ -836,6 +914,9 @@ impl FujiDaemon {
             }
         }
         self.idle_notify.notify_waiters();
+        if !preview_only && result.ok {
+            self.sync_notify.notify_one();
+        }
 
         serde_json::to_value(serde_json::json!({
             "result": result,
@@ -901,7 +982,65 @@ impl FujiDaemon {
         serde_json::to_value(res).map_err(|e| e.to_string())
     }
 
-    fn rpc_archive_b2(&self, params: serde_json::Value) -> Result<serde_json::Value, String> {
+    async fn run_b2_archive_tracked(
+        &self,
+        dry_run: bool,
+        remote_override: Option<String>,
+    ) -> Result<crate::b2::ArchiveSummary, String> {
+        {
+            let mut st = self.state.lock().await;
+            if st.b2_syncing && !dry_run {
+                return Err("B2 sync already in progress".into());
+            }
+            if !dry_run {
+                st.b2_syncing = true;
+                st.b2_done = 0;
+                st.b2_total = 0;
+                st.b2_speed_mbps_x10 = 0;
+                st.b2_last_error = None;
+            }
+        }
+        let photos_dir = self.config.photos_dir.clone();
+        let cache_dir = self.config.cache_dir.clone();
+        let remote = remote_override.or_else(|| self.config.b2_remote.clone());
+        let state_arc = self.state.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let summary = B2Archiver::archive_with_progress(
+                &photos_dir,
+                &cache_dir,
+                remote.as_deref(),
+                dry_run,
+                |done, total, bps| {
+                    if !dry_run
+                        && let Ok(mut st) = state_arc.try_lock()
+                    {
+                        st.b2_done = done;
+                        st.b2_total = total;
+                        st.b2_speed_mbps_x10 = ((bps / 1_048_576.0) * 10.0).round() as u64;
+                    }
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            if !dry_run {
+                let _ = FolioHandoff::reconcile_b2(&photos_dir, &cache_dir, remote.as_deref());
+            }
+            Ok::<_, String>(summary)
+        })
+        .await
+        .map_err(|e| format!("B2 worker join error: {e}"))?;
+
+        if !dry_run {
+            let mut st = self.state.lock().await;
+            st.b2_syncing = false;
+            match &res {
+                Ok(_) => st.b2_last_error = None,
+                Err(e) => st.b2_last_error = Some(e.clone()),
+            }
+        }
+        res
+    }
+
+    async fn rpc_archive_b2(&self, params: serde_json::Value) -> Result<serde_json::Value, String> {
         let dry_run = params
             .get("dry_run")
             .and_then(|v| v.as_bool())
@@ -909,23 +1048,37 @@ impl FujiDaemon {
         let remote = params
             .get("remote")
             .and_then(|v| v.as_str())
-            .or(self.config.b2_remote.as_deref());
-        let summary = B2Archiver::archive(
-            &self.config.photos_dir,
-            &self.config.cache_dir,
-            remote,
-            dry_run,
-        )
-        .map_err(|e| e.to_string())?;
-        if !dry_run {
-            let _ = FolioHandoff::sync_dir(&self.config.photos_dir);
-        }
+            .map(ToOwned::to_owned);
+        let summary = self.run_b2_archive_tracked(dry_run, remote).await?;
         serde_json::to_value(summary).map_err(|e| e.to_string())
     }
 
     fn rpc_sync_folio(&self) -> Result<serde_json::Value, String> {
-        let summary = FolioHandoff::sync_dir(&self.config.photos_dir);
+        let summary = FolioHandoff::reconcile_b2(
+            &self.config.photos_dir,
+            &self.config.cache_dir,
+            self.config.b2_remote.as_deref(),
+        );
         serde_json::to_value(summary).map_err(|e| e.to_string())
+    }
+
+    fn rpc_get_settings(&self) -> Result<serde_json::Value, String> {
+        let index = PhotoIndex::open(&self.config.cache_dir).map_err(|e| e.to_string())?;
+        let s: DaemonSettings = index.get_settings();
+        serde_json::to_value(s).map_err(|e| e.to_string())
+    }
+
+    fn rpc_set_settings(&self, params: serde_json::Value) -> Result<serde_json::Value, String> {
+        let auto_sync = params.get("auto_sync").and_then(|v| v.as_bool());
+        let import_format = params.get("import_format").and_then(|v| v.as_str());
+        let index = PhotoIndex::open(&self.config.cache_dir).map_err(|e| e.to_string())?;
+        let s = index
+            .set_settings(auto_sync, import_format)
+            .map_err(|e| e.to_string())?;
+        if s.auto_sync {
+            self.sync_notify.notify_one();
+        }
+        serde_json::to_value(s).map_err(|e| e.to_string())
     }
 
     fn rpc_offload_rafs(&self, params: serde_json::Value) -> Result<serde_json::Value, String> {

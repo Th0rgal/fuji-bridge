@@ -65,6 +65,13 @@ structure StatusData where
   speedMbpsX10 : Nat := 0
   doneCount : Nat := 0
   totalCount : Nat := 0
+  autoSync : Bool := true
+  importFormat : String := "jpg-raw"
+  b2Syncing : Bool := false
+  b2Done : Nat := 0
+  b2Total : Nat := 0
+  b2SpeedMbpsX10 : Nat := 0
+  b2LastError : String := ""
   deriving Repr, Inhabited
 
 private def parseKvLines (raw : String) : List (String × String) :=
@@ -98,6 +105,13 @@ def fetchStatus : IO (Except String StatusData) := do
       speedMbpsX10 := (lookupKv kvs "speed_mbps_x10").toNat?.getD 0
       doneCount := (lookupKv kvs "done_count").toNat?.getD 0
       totalCount := (lookupKv kvs "total_count").toNat?.getD 0
+      autoSync := (lookupKv kvs "auto_sync") != "0"
+      importFormat := let f := lookupKv kvs "import_format"; if f.isEmpty then "jpg-raw" else f
+      b2Syncing := lookupKv kvs "b2_syncing" == "1"
+      b2Done := (lookupKv kvs "b2_done").toNat?.getD 0
+      b2Total := (lookupKv kvs "b2_total").toNat?.getD 0
+      b2SpeedMbpsX10 := (lookupKv kvs "b2_speed_mbps_x10").toNat?.getD 0
+      b2LastError := lookupKv kvs "b2_last_error"
     }
 
 structure LibraryData where
@@ -546,20 +560,31 @@ def syncFolioLibrary (photosDir : String) : IO (Except String String) := do
     let _ ← runCmd "folio-photos-cli" #["sync_now", "{}"]
     return .ok "Synced library to Folio Photos"
 
-/-- Open Folio Photos Desktop (optionally passing the tile's local file path). -/
+/-- Open Folio Photos Desktop in full library mode (focusing an already-running Folio window
+    via single-instance deep-link when available) filtered to Fujifilm or straight to the shot's Lightbox. -/
 def openInFolio (tile? : Option PhotoTile) : IO (Except String String) := do
   let args : Array String :=
     match tile? with
     | some t =>
-      if !t.filePath.isEmpty then #[t.filePath]
-      else #[]
-    | none => #[]
+      if !t.stem.isEmpty then #["--fuji", "--open-stem", t.stem]
+      else #["--fuji"]
+    | none => #["--fuji"]
   try
     let _ ← IO.Process.spawn { cmd := "folio-photos-desktop", args := args }
-    let label := tile?.map (·.stem) |>.getD "library"
+    let label := tile?.map (·.stem) |>.getD "Fujifilm library"
     return .ok s!"Opened {label} in Folio Photos"
   catch e =>
     return .error s!"Could not launch folio-photos-desktop: {e}"
+
+/-- Persist `auto_sync` and/or `import_format` settings in `fuji-bridged`'s SQLite database. -/
+def persistDaemonSettings (autoSync : Option Bool) (fmt : Option ImportFormat) : IO Unit := do
+  let mut args : Array String := #["ui", "set-settings"]
+  if let some a := autoSync then
+    args := args ++ #["--auto-sync", if a then "true" else "false"]
+  if let some f := fmt then
+    args := args ++ #["--import-format", f.toCliArg]
+  let _ ← runCli args
+  pure ()
 
 /-- Safely offload local `.RAF` files that are SHA-256 verified in Backblaze B2. -/
 def offloadVerifiedRafs (dryRun : Bool) (stems : List String := []) : IO (Except String String) := do
