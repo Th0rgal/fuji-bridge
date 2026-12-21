@@ -4,6 +4,7 @@ import LeanUI.Text
 import LeanUI.Runtime
 import LeanUI.Kit
 import LeanUI.Kit.Shaper
+import Std.Data.HashMap
 import FujiDesktop.Theme
 import FujiDesktop.State
 import FujiDesktop.GridLayout
@@ -65,6 +66,7 @@ def idViewerPrev : EntityId := 41
 def idViewerNext : EntityId := 42
 def idViewerInspector : EntityId := 43
 def idViewerLike : EntityId := 44
+def idViewerOpenFolder : EntityId := 45
 def idGridScroll : EntityId := 50
 def idTileBase : EntityId := 10000
 
@@ -139,6 +141,7 @@ def buildFujiContextMenu (st : FujiState) (x y : Int) : ContextMenuState :=
       MenuItem.folderSubmenu "ctx:fmt" "Import Format" fmtSub "sliders",
       MenuItem.separator,
       MenuItem.action "ctx:open" "Open Preview" "expand" "↵",
+      MenuItem.action "ctx:openFolder" "Open in File Explorer" "folder-open" "O",
       MenuItem.action "ctx:like" ("Star" ++ suffix ++ " in Folio") "heart" "F",
       MenuItem.separator,
       MenuItem.action "ctx:scanUsb" "Rescan USB-C Card" "usb" "S",
@@ -160,9 +163,17 @@ private structure Builder where
 private def px (sc : Nat) (n : Int) : Int := (n * (sc : Int)) / (scaleDen : Int)
 private def pxN (sc : Nat) (n : Nat) : Nat := (n * sc) / scaleDen
 private def sub (n : Int) : Int := n * (subPerPx : Int)
+private def pxSub (sc : Nat) (nSub : Int) : Int := (nSub * (sc : Int)) / ((subPerPx * scaleDen : Nat) : Int)
 
 private def devRect (sc : Nat) (x y w h : Int) : Rect :=
   { x := px sc x, y := px sc y, w := px sc w, h := px sc h }
+
+private def devRectSub (sc : Nat) (xSub ySub wSub hSub : Int) : Rect :=
+  let x0 := pxSub sc xSub
+  let y0 := pxSub sc ySub
+  let x1 := pxSub sc (xSub + wSub)
+  let y1 := pxSub sc (ySub + hSub)
+  { x := x0, y := y0, w := max 1 (x1 - x0), h := max 1 (y1 - y0) }
 
 private def subRect (x y w h : Int) : Rect :=
   { x := sub x, y := sub y, w := sub w, h := sub h }
@@ -172,6 +183,11 @@ private def pushQuad (b : Builder) (x y w h : Int) (fill : Color) (rad : Nat := 
   let bwPx := if bw > 0 then max 1 (pxN b.sc bw) else 0
   { b with prims := b.prims.push (.quad (devRect b.sc x y w h) fill (pxN b.sc rad) bwPx border) }
 
+private def pushQuadSub (b : Builder) (xSub ySub wSub hSub : Int) (fill : Color) (rad : Nat := 0)
+    (bw : Nat := 0) (border : Color := 0) : Builder :=
+  let bwPx := if bw > 0 then max 1 (pxN b.sc bw) else 0
+  { b with prims := b.prims.push (.quad (devRectSub b.sc xSub ySub wSub hSub) fill (pxN b.sc rad) bwPx border) }
+
 private def pushRRect (b : Builder) (x y w h : Int) (fill : Color)
     (bt br bb bl : Nat) (border : Color) : Builder :=
   let s (v : Nat) := if v > 0 then max 1 (pxN b.sc v) else 0
@@ -180,10 +196,19 @@ private def pushRRect (b : Builder) (x y w h : Int) (fill : Color)
 private def pushHit (b : Builder) (id : EntityId) (x y w h : Int) : Builder :=
   { b with hits := b.hits.push (id, subRect x y w h), focus := b.focus.push id }
 
+private def pushHitSub (b : Builder) (id : EntityId) (xSub ySub wSub hSub : Int) : Builder :=
+  { b with hits := b.hits.push (id, { x := xSub, y := ySub, w := wSub, h := hSub }), focus := b.focus.push id }
+
 private def drawText (b : Builder) (font : Text.FontHandle) (pt : Nat)
     (x y : Int) (col : Color) (txt : String) (features : String := "") : IO Builder := do
   if txt.isEmpty || font.facePtr == 0 then return b
   let (ac', _, glyphs) ← Text.layoutTextRun b.ac font (pt * subPerPx) b.sc (sub x) (sub y) col txt features
+  return { b with ac := ac', prims := b.prims ++ glyphs }
+
+private def drawTextSub (b : Builder) (font : Text.FontHandle) (pt : Nat)
+    (xSub ySub : Int) (col : Color) (txt : String) (features : String := "") : IO Builder := do
+  if txt.isEmpty || font.facePtr == 0 then return b
+  let (ac', _, glyphs) ← Text.layoutTextRun b.ac font (pt * subPerPx) b.sc xSub ySub col txt features
   return { b with ac := ac', prims := b.prims ++ glyphs }
 
 private def drawTextAdv (b : Builder) (font : Text.FontHandle) (pt : Nat)
@@ -199,6 +224,15 @@ private def drawCenteredText (b : Builder) (font : Text.FontHandle) (pt : Nat)
   let (ac1, advSub, _) ← Text.layoutTextRun b.ac font (pt * subPerPx) b.sc 0 0 col txt features
   let txSub := sub x + max (sub 8) ((sub w - advSub) / 2)
   let tySub := sub y + (sub h) / 2 + sub (pt / 3 + 1)
+  let (ac2, _, glyphs) ← Text.layoutTextRun ac1 font (pt * subPerPx) b.sc txSub tySub col txt features
+  return { b with ac := ac2, prims := b.prims ++ glyphs }
+
+private def drawCenteredTextSub (b : Builder) (font : Text.FontHandle) (pt : Nat)
+    (xSub ySub wSub hSub : Int) (col : Color) (txt : String) (features : String := "") : IO Builder := do
+  if txt.isEmpty || font.facePtr == 0 then return b
+  let (ac1, advSub, _) ← Text.layoutTextRun b.ac font (pt * subPerPx) b.sc 0 0 col txt features
+  let txSub := xSub + max (sub 4) ((wSub - advSub) / 2)
+  let tySub := ySub + hSub / 2 + sub (pt / 3 + 1)
   let (ac2, _, glyphs) ← Text.layoutTextRun ac1 font (pt * subPerPx) b.sc txSub tySub col txt features
   return { b with ac := ac2, prims := b.prims ++ glyphs }
 
@@ -221,6 +255,17 @@ private def drawKitIconInBox (b : Builder) (name : String) (x y w h : Int)
   let dst : Rect := { x := ix, y := iy, w := iconPx, h := iconPx }
   { b with ac := ac', prims := b.prims.push (.mask entry.page entry.uv dst col) }
 
+private def drawKitIconInBoxSub (b : Builder) (name : String) (xSub ySub wSub hSub : Int)
+    (sizeLogical : Nat) (col : Color) (strokeTenths : Nat := 15) : Builder :=
+  let box := devRectSub b.sc xSub ySub wSub hSub
+  let iconPx := max 8 (pxN b.sc sizeLogical)
+  let stViewbox := max 44 (min 84 (strokeTenths * 4))
+  let (ac', entry) := b.ac.getOrRasterizeIcon (LeanUI.Kit.Icons.iconPaths name) iconPx iconPx stViewbox
+  let ix := box.x + (box.w - (iconPx : Int)) / 2
+  let iy := box.y + (box.h - (iconPx : Int)) / 2
+  let dst : Rect := { x := ix, y := iy, w := iconPx, h := iconPx }
+  { b with ac := ac', prims := b.prims.push (.mask entry.page entry.uv dst col) }
+
 -- =============================================================================
 -- `LeanUI.Kit.SidebarTree` & `LeanUI.Kit.Toolbar` Builders
 -- =============================================================================
@@ -232,7 +277,7 @@ private def activeSidebarId (st : FujiState) : String :=
   | .backup => "nav:backup"
   | .diagnostics => "nav:diag"
 
-private def buildFujiSidebarRows (st : FujiState) : Array SidebarRow := Id.run do
+def buildFujiSidebarRows (st : FujiState) : Array SidebarRow := Id.run do
   let camTitle :=
     if !st.usbCameraName.isEmpty then truncateStr st.usbCameraName 18
     else if !st.bleCameraName.isEmpty then truncateStr st.bleCameraName 18
@@ -372,8 +417,17 @@ private def buildFujiStageTopbar (theme : LeanUI.Theme) (st : FujiState)
 def tileThumbKey (t : PhotoTile) : String :=
   if !t.thumbPath.isEmpty then t.thumbPath else s!"demo://fuji/{t.id}"
 
+/-- Cached grid layout + O(1) tile lookup passed from `Main.lean` so 120Hz scroll frames do
+    zero O(N) layout recomputation and zero O(N) per-tile scans. -/
+structure CachedGridData where
+  placed : Array PlacedTile
+  totalContentH : Nat
+  tilesById : Std.HashMap Nat PhotoTile
+
 def buildFrame (rt : Runtime.RuntimeState FujiState) (fonts : ExtraFonts)
-    (bank : TwoTierImageBank) (spinnerPhase : Nat := 0) :
+    (bank : TwoTierImageBank) (spinnerPhase : Nat := 0)
+    (cachedGrid? : Option CachedGridData := none)
+    (cachedSidebarRows? : Option (Array SidebarRow) := none) :
     IO (Runtime.FrameView × List Runtime.ScrollRegion) := do
   let st := rt.app
   let pal := palette st.theme
@@ -402,6 +456,8 @@ def buildFrame (rt : Runtime.RuntimeState FujiState) (fonts : ExtraFonts)
       | some t => s!"{t.stem}  ·  {if t.hasRaw && t.hasJpeg then "JPEG + RAF" else if t.hasRaw then "RAF" else "JPEG"}"
       | none => "Photo Viewer"
     b ← drawText b headFont 16 20 28 0xF4F4F5FF vTitle
+    b ← drawButton b rt.primaryFont idViewerOpenFolder (stageW - 438) 8 84 28 "Folder (O)"
+          (hov == some idViewerOpenFolder) 0x1E1E20FF 0x2C2C2EFF 0x333336FF 0xF4F4F5FF 11 6
     b ← drawButton b rt.primaryFont idViewerLike (stageW - 346) 8 88 28
           (if curLiked then "★ Folio" else "☆ Star (F)")
           (hov == some idViewerLike)
@@ -527,11 +583,19 @@ def buildFrame (rt : Runtime.RuntimeState FujiState) (fonts : ExtraFonts)
 
       let tilesTopY := gridY + 36
       let tilesViewH := max 100 (vh - tilesTopY - 12)
-      let placed := layoutJustifiedGrid visible st.rowHeightPx 10 gridW.toNat
-      let totalContentH : Nat := placed.foldl (fun acc p => max acc (p.y + p.h + 24)) 0
+      let (placedArr, totalContentH, tileLookup) : Array PlacedTile × Nat × (Nat → Option PhotoTile) :=
+        match cachedGrid? with
+        | some cg => (cg.placed, cg.totalContentH, fun id => cg.tilesById.get? id)
+        | none =>
+          let placedList := layoutJustifiedGrid visible st.rowHeightPx 10 gridW.toNat
+          let arr := placedList.toArray
+          let tot := arr.foldl (fun acc p => max acc (p.y + p.h + 24)) 0
+          let mp : Std.HashMap Nat PhotoTile := visible.foldl (fun acc t => acc.insert t.id t) {}
+          (arr, tot, fun id => mp.get? id)
       let maxScrollPx : Nat := if totalContentH > tilesViewH.toNat then totalContentH - tilesViewH.toNat else 0
       let limitYSub : SubPx := maxScrollPx * subPerPx
       let effScrollSub : SubPx := min st.scrollYSub limitYSub
+      let effScrollInt : Int := effScrollSub
       let scrollPx : Int := effScrollSub / subPerPx
       let gridBoundsSub : Rect := subRect mainX tilesTopY mainW tilesViewH
       let gridDragActive : Bool := rt.activeScrollbarDrag.any (·.regionId == idGridScroll)
@@ -545,18 +609,30 @@ def buildFrame (rt : Runtime.RuntimeState FujiState) (fonts : ExtraFonts)
 
       b := { b with prims := b.prims.push (.clipPush (devRect sc gridX tilesTopY gridW tilesViewH)) }
       let multiActive := !st.selection.selected.isEmpty
+      let startIdx := firstVisibleTileIdx placedArr (scrollPx - 20)
+      let maxVisY : Int := tilesTopY + tilesViewH + 20
+      let tilesTopYSub : Int := sub tilesTopY
+      let clipTopSub : Int := sub tilesTopY
+      let clipBotSub : Int := sub (tilesTopY + tilesViewH)
 
-      for p in placed do
+      for idx in [startIdx:placedArr.size] do
+        let p := placedArr[idx]!
         let tx : Int := gridX + (p.x : Int)
         let ty : Int := tilesTopY + (p.y : Int) - scrollPx
+        if ty > maxVisY then
+          break
+        let txSub : Int := sub tx
+        let tySub : Int := tilesTopYSub + sub (p.y : Int) - effScrollInt
         let tw : Int := p.w
         let th : Int := p.h
-        if ty + th >= tilesTopY - 20 && ty <= tilesTopY + tilesViewH + 20 then
-          let tileOpt := visible.find? (fun t => t.id == p.id)
+        let twSub : Int := sub tw
+        let thSub : Int := sub th
+        if ty + th >= tilesTopY - 20 then
+          let tileOpt := tileLookup p.id
           let tileEnt : EntityId := idTileBase + p.id
           let isSel := st.selection.isSelected p.id
           let isHov := hov == some tileEnt
-          let dstDev := devRect sc tx ty tw th
+          let dstDev := devRectSub sc txSub tySub twSub thSub
           let radDev := pxN sc pal.photoCornerPx
           let key := tileOpt.map tileThumbKey |>.getD s!"demo://fuji/{p.id}"
 
@@ -564,46 +640,46 @@ def buildFrame (rt : Runtime.RuntimeState FujiState) (fonts : ExtraFonts)
           | some (sheetCrop, sheetGen) =>
             b := { b with prims := b.prims.push (.image 0 sheetCrop dstDev radDev sheetGen) }
           | none =>
-            b := pushQuad b tx ty tw th pal.surfaceElevated pal.photoCornerPx 1 pal.border
+            b := pushQuadSub b txSub tySub twSub thSub pal.surfaceElevated pal.photoCornerPx 1 pal.border
 
           -- Subtle bottom gradient vignette so film recipe & stem metadata read crisply
           if th >= 72 then
-            let stripDev := devRect sc tx (ty + th - 28) tw 28
+            let stripDev := devRectSub sc txSub (tySub + thSub - sub 28) twSub (sub 28)
             b := { b with prims := b.prims.push (.linear stripDev 0x00000000 0x000000A8 180 radDev) }
 
           -- Multi-selection 2px accent ring + top-left check badge
           if isSel then
-            b := pushQuad b tx ty tw th 0 pal.photoCornerPx 2 pal.accent
-            b := pushQuad b (tx + 8) (ty + 8) 20 20 pal.accent 10 2 0xFFFFFFFF
-            b := drawKitIconInBox b "check" (tx + 8) (ty + 8) 20 20 12 0xFFFFFFFF 18
+            b := pushQuadSub b txSub tySub twSub thSub 0 pal.photoCornerPx 2 pal.accent
+            b := pushQuadSub b (txSub + sub 8) (tySub + sub 8) (sub 20) (sub 20) pal.accent 10 2 0xFFFFFFFF
+            b := drawKitIconInBoxSub b "check" (txSub + sub 8) (tySub + sub 8) (sub 20) (sub 20) 12 0xFFFFFFFF 18
           else if isHov || multiActive then
             if isHov then
-              b := pushQuad b tx ty tw th 0 pal.photoCornerPx 1 0xFFFFFF99
-            b := pushQuad b (tx + 8) (ty + 8) 20 20 0x0B0B0C68 10 1 0xFFFFFFB8
+              b := pushQuadSub b txSub tySub twSub thSub 0 pal.photoCornerPx 1 0xFFFFFF99
+            b := pushQuadSub b (txSub + sub 8) (tySub + sub 8) (sub 20) (sub 20) 0x0B0B0C68 10 1 0xFFFFFFB8
 
-          let hitY0 := max tilesTopY ty
-          let hitY1 := min (tilesTopY + tilesViewH) (ty + th)
-          if hitY1 > hitY0 then
-            b := pushHit b tileEnt tx hitY0 tw (hitY1 - hitY0)
+          let hitY0Sub := max clipTopSub tySub
+          let hitY1Sub := min clipBotSub (tySub + thSub)
+          if hitY1Sub > hitY0Sub then
+            b := pushHitSub b tileEnt txSub hitY0Sub twSub (hitY1Sub - hitY0Sub)
 
           if let some t := tileOpt then
             let liked := isTileLiked st t
             let badge := t.badge
             if liked then
-              let hx := if isSel || isHov || multiActive then tx + 32 else tx + 8
-              b := pushQuad b hx (ty + 8) 20 20 0x101013C4 10 1 0xFFFFFF24
-              b := drawKitIconInBox b "heart" hx (ty + 8) 20 20 12 0xEF7F8BFF 18
+              let hxSub := if isSel || isHov || multiActive then txSub + sub 32 else txSub + sub 8
+              b := pushQuadSub b hxSub (tySub + sub 8) (sub 20) (sub 20) 0x101013C4 10 1 0xFFFFFF24
+              b := drawKitIconInBoxSub b "heart" hxSub (tySub + sub 8) (sub 20) (sub 20) 12 0xEF7F8BFF 18
             if !badge.isEmpty then
-              let bx := tx + tw - 42
-              b := pushQuad b bx (ty + 8) 34 18 0x0B0B0CD0 5
-              b ← drawCenteredText b rt.monoFont 9 bx (ty + 8) 34 18 pal.accent badge
+              let bxSub := txSub + twSub - sub 42
+              b := pushQuadSub b bxSub (tySub + sub 8) (sub 34) (sub 18) 0x0B0B0CD0 5
+              b ← drawCenteredTextSub b rt.monoFont 9 bxSub (tySub + sub 8) (sub 34) (sub 18) pal.accent badge
             if t.archivedB2 then
-              let gx := if !badge.isEmpty then tx + tw - 56 else tx + tw - 18
-              b := pushQuad b gx (ty + 12) 10 10 0x0B0B0CCC 5
-              b := pushQuad b (gx + 2) (ty + 14) 6 6 pal.good 3
+              let gxSub := if !badge.isEmpty then txSub + twSub - sub 56 else txSub + twSub - sub 18
+              b := pushQuadSub b gxSub (tySub + sub 12) (sub 10) (sub 10) 0x0B0B0CCC 5
+              b := pushQuadSub b (gxSub + sub 2) (tySub + sub 14) (sub 6) (sub 6) pal.good 3
             let maxCapChars : Nat := max 8 ((tw.toNat - 16) / 7)
             let rawCap := if t.recipeFilm.isEmpty then t.stem else s!"{t.stem} · {t.recipeFilm}"
-            b ← drawText b rt.monoFont 10 (tx + 10) (ty + th - 9) 0xF4F4F5FF (truncateStr rawCap maxCapChars)
+            b ← drawTextSub b rt.monoFont 10 (txSub + sub 10) (tySub + thSub - sub 9) 0xF4F4F5FF (truncateStr rawCap maxCapChars)
 
       b := { b with prims := b.prims.push .clipPop }
       if limitYSub > 0 then
@@ -625,7 +701,7 @@ def buildFrame (rt : Runtime.RuntimeState FujiState) (fonts : ExtraFonts)
     let maxScrollPx : Nat := if totalH > cardsH.toNat then totalH - cardsH.toNat else 0
     let limitYSub : SubPx := maxScrollPx * subPerPx
     let effScrollSub : SubPx := min st.scrollYSub limitYSub
-    let scrollPx : Int := effScrollSub / subPerPx
+    let effScrollInt : Int := effScrollSub
     let listBoundsSub : Rect := subRect mainX cardsY mainW cardsH
     let listDragActive : Bool := rt.activeScrollbarDrag.any (·.regionId == idGridScroll)
     scrollRegions :=
@@ -635,21 +711,26 @@ def buildFrame (rt : Runtime.RuntimeState FujiState) (fonts : ExtraFonts)
     if st.recipes.isEmpty then
       b ← drawText b rt.primaryFont 13 (listX + 4) (cardsY + 28) pal.fgMuted "No Fujifilm MakerNote recipes indexed yet."
     else
-      let mut ry : Int := cardsY - scrollPx
+      let mut rySub : Int := sub cardsY - effScrollInt
+      let rowHSub : Int := sub rowH
+      let cardsTopSub : Int := sub cardsY
+      let cardsBotSub : Int := sub (cardsY + cardsH)
+      let listXSub : Int := sub listX
+      let listWSub : Int := sub listW
       for rg in st.recipes do
-        if ry + rowH >= cardsY && ry <= cardsY + cardsH then
-          b := pushQuad b listX ry listW rowH pal.surface 8 1 pal.border
+        if rySub + rowHSub >= cardsTopSub && rySub <= cardsBotSub then
+          b := pushQuadSub b listXSub rySub listWSub rowHSub pal.surface 8 1 pal.border
           let rKey := if !rg.thumbPath.isEmpty then rg.thumbPath else s!"recipe://{rg.film}"
           match bank.thumbs.peekSheetCrop? rKey 96 64 with
           | some (crop, gen) =>
-            b := { b with prims := b.prims.push (.image 0 crop (devRect sc (listX + 10) (ry + 10) 96 64) (pxN sc 4) gen) }
+            b := { b with prims := b.prims.push (.image 0 crop (devRectSub sc (listXSub + sub 10) (rySub + sub 10) (sub 96) (sub 64)) (pxN sc 4) gen) }
           | none =>
-            b := pushQuad b (listX + 10) (ry + 10) 96 64 pal.surfaceElevated 4
-          b ← drawText b headFont 17 (listX + 120) (ry + 28) pal.fgStrong rg.film
-          b ← drawText b rt.monoFont 11 (listX + listW - 110) (ry + 27) pal.accent s!"{rg.count} photos" "tnum"
-          b ← drawText b rt.monoFont 11 (listX + 120) (ry + 50) pal.fgMuted (truncateStr rg.signature 86)
-          b ← drawText b rt.monoFont 10 (listX + 120) (ry + 68) pal.fgSubtle s!"Sample: {rg.sampleStem}"
-        ry := ry + rowH + 10
+            b := pushQuadSub b (listXSub + sub 10) (rySub + sub 10) (sub 96) (sub 64) pal.surfaceElevated 4
+          b ← drawTextSub b headFont 17 (listXSub + sub 120) (rySub + sub 28) pal.fgStrong rg.film
+          b ← drawTextSub b rt.monoFont 11 (listXSub + listWSub - sub 110) (rySub + sub 27) pal.accent s!"{rg.count} photos" "tnum"
+          b ← drawTextSub b rt.monoFont 11 (listXSub + sub 120) (rySub + sub 50) pal.fgMuted (truncateStr rg.signature 86)
+          b ← drawTextSub b rt.monoFont 10 (listXSub + sub 120) (rySub + sub 68) pal.fgSubtle s!"Sample: {rg.sampleStem}"
+        rySub := rySub + rowHSub + sub 10
     b := { b with prims := b.prims.push .clipPop }
     if limitYSub > 0 then
       let sbPrims := overlayScrollbarPrims sc st.theme.isDark listBoundsSub limitYSub effScrollSub
@@ -727,7 +808,7 @@ def buildFrame (rt : Runtime.RuntimeState FujiState) (fonts : ExtraFonts)
     theme := theme
     layout := shellLayout
     topbar := topbarCfg
-    sidebarRows := buildFujiSidebarRows st
+    sidebarRows := cachedSidebarRows?.getD (buildFujiSidebarRows st)
     sidebarSelection := sbSel
     sidebarScrollYPx := st.sidebarScroll.offsetPx
     sidebarScrollSub := some st.sidebarScroll.offsetSub

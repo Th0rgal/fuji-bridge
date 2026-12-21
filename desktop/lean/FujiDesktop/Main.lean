@@ -4,6 +4,7 @@ import LeanUI.Text
 import LeanUI.Vulkan
 import LeanUI.Runtime
 import LeanUI.Kit
+import Std.Data.HashMap
 import FujiDesktop.Theme
 import FujiDesktop.State
 import FujiDesktop.GridLayout
@@ -140,6 +141,8 @@ inductive BgCommand where
   | runSpeedTest
   | stopTransfer
   | toggleFolioLike (tile : PhotoTile) (liked : Bool)
+  | openInFolder (tile : PhotoTile) (photosDir : String)
+  | loadThumbs (batch : List (String × Nat × Nat))
   deriving Repr
 
 /-- Incoming async updates delivered from background worker tasks. -/
@@ -156,6 +159,7 @@ inductive BgUpdate where
   | systemTheme (mode : ThemeMode)
   | message (msg : String)
   | busyFlag (busy : Bool) (phase : String)
+  | thumbsLoaded
 
 private def loadRgbaIntoBank (bankRef : IO.Ref TwoTierImageBank) (path : String) (w h : Nat)
     (isViewer : Bool := false) : IO Bool := do
@@ -317,6 +321,17 @@ private def spawnCommand (cmd : BgCommand) (qRef : IO.Ref (Array BgUpdate))
       match ← syncFolioLike tile liked with
       | .ok msg => pushUpdate qRef notify (.message msg)
       | .error err => pushUpdate qRef notify (.message s!"Folio sync: {err}")
+    | .openInFolder tile photosDir =>
+      match ← openInFolder tile photosDir with
+      | .ok msg => pushUpdate qRef notify (.message msg)
+      | .error err => pushUpdate qRef notify (.message s!"Open folder: {err}")
+    | .loadThumbs batch =>
+      let mut anyLoaded := false
+      for (path, w, h) in batch do
+        let ok ← loadRgbaIntoBank bankRef path w h false
+        if ok then anyLoaded := true
+      if anyLoaded then
+        pushUpdate qRef notify .thumbsLoaded
 
 private def applyUpdate (st : FujiState) (u : BgUpdate) : FujiState :=
   match u with
@@ -387,6 +402,76 @@ private def applyUpdate (st : FujiState) (u : BgUpdate) : FujiState :=
   | .message m => { st with statusMessage := m }
   | .busyFlag busy ph =>
     { st with camera := { st.camera with busy := busy, phase := ph }, statusMessage := ph }
+  | .thumbsLoaded => st
+
+private structure GridCacheEntry where
+  tab : GalleryTab := .imported
+  filter : LibraryFilter := .all
+  rowHeightPx : Nat := 0
+  gridW : Nat := 0
+  tileCount : Nat := 0
+  firstId : Nat := 0
+  lastId : Nat := 0
+  data : Ui.CachedGridData := { placed := #[], totalContentH := 0, tilesById := {} }
+
+private def getOrComputeGridCache (cacheRef : IO.Ref GridCacheEntry) (st : FujiState)
+    (gridW : Nat) : IO Ui.CachedGridData := do
+  let visible := activeTiles st
+  let n := visible.length
+  let fId := visible.head?.map (·.id) |>.getD 0
+  let lId := visible.getLast?.map (·.id) |>.getD 0
+  let cur ← cacheRef.get
+  if cur.tab == st.tab && cur.filter == st.filter && cur.rowHeightPx == st.rowHeightPx &&
+     cur.gridW == gridW && cur.tileCount == n && cur.firstId == fId && cur.lastId == lId then
+    return cur.data
+  let placed := (layoutJustifiedGrid visible st.rowHeightPx 10 gridW).toArray
+  let totalH := placed.foldl (fun acc p => max acc (p.y + p.h + 24)) 0
+  let mut mp : Std.HashMap Nat PhotoTile := {}
+  for t in visible do
+    mp := mp.insert t.id t
+  let data : Ui.CachedGridData := { placed := placed, totalContentH := totalH, tilesById := mp }
+  cacheRef.set {
+    tab := st.tab, filter := st.filter, rowHeightPx := st.rowHeightPx,
+    gridW := gridW, tileCount := n, firstId := fId, lastId := lId, data := data
+  }
+  return data
+
+private structure SidebarCacheEntry where
+  usbName : String := ""
+  bleName : String := ""
+  cameraName : String := ""
+  link : LinkKind := .none
+  busy : Bool := false
+  doneCount : Nat := 0
+  totalCount : Nat := 0
+  batteryPct : Option Nat := none
+  camLen : Nat := 0
+  impLen : Nat := 0
+  recLen : Nat := 0
+  bakLen : Nat := 0
+  rows : Array SidebarRow := #[]
+
+private def getOrComputeSidebarRows (cacheRef : IO.Ref SidebarCacheEntry) (st : FujiState) :
+    IO (Array SidebarRow) := do
+  let cur ← cacheRef.get
+  if !cur.rows.isEmpty &&
+     cur.usbName == st.usbCameraName && cur.bleName == st.bleCameraName &&
+     cur.cameraName == st.camera.cameraName && cur.link == st.camera.link &&
+     cur.busy == st.camera.busy && cur.doneCount == st.camera.doneCount &&
+     cur.totalCount == st.camera.totalCount && cur.batteryPct == st.camera.batteryPct &&
+     cur.camLen == st.cameraTiles.length && cur.impLen == st.importedTiles.length &&
+     cur.recLen == st.recipes.length && cur.bakLen == st.backups.length then
+    return cur.rows
+  let rows := Ui.buildFujiSidebarRows st
+  cacheRef.set {
+    usbName := st.usbCameraName, bleName := st.bleCameraName,
+    cameraName := st.camera.cameraName, link := st.camera.link,
+    busy := st.camera.busy, doneCount := st.camera.doneCount,
+    totalCount := st.camera.totalCount, batteryPct := st.camera.batteryPct,
+    camLen := st.cameraTiles.length, impLen := st.importedTiles.length,
+    recLen := st.recipes.length, bakLen := st.backups.length, rows := rows
+  }
+  return rows
 
 private structure LiveModel where
   ui : FujiState
@@ -397,6 +482,9 @@ private structure LiveModel where
   scrollOwner : Nat := 0
   gridLimitSub : SubPx := 0
   sidebarLimitSub : SubPx := 0
+  pinchActive : Bool := false
+  pinchStartRowHeight : Nat := 190
+  lastScrollYSub : SubPx := 0
   lastSpinnerMs : Nat := 0
   spinnerPhase : Nat := 0
   currentImages : ImageStore := #[]
@@ -473,6 +561,16 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       | none => onlyUi s
     else onlyUi s
 
+  let openTileFolder (s : FujiState) (tileId? : Option Nat) : LiveModel × Damage :=
+    let target? :=
+      tileId?.bind (fun tid => (activeTiles s).find? (·.id == tid))
+        |>.orElse (fun _ =>
+          s.selection.primary.orElse (fun _ => s.selection.selected.head?)
+            |>.bind (fun tid => (activeTiles s).find? (·.id == tid)))
+    match target? with
+    | some t => withCmd { s with statusMessage := s!"Opening {t.stem} in file explorer…" } (.openInFolder t s.photosDir)
+    | none => (m, none)
+
   let executeContextAction (s0 : FujiState) (it : MenuItem) : LiveModel × Damage :=
     let s := { s0 with kitContextMenu := none }
     if it.id == "ctx:import" then triggerImportSelection s
@@ -483,6 +581,8 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       match s.selection.primary.orElse (fun _ => s.selection.selected.head?) with
       | some tid => openTile s tid
       | none => onlyUi s
+    else if it.id == "ctx:openFolder" then
+      openTileFolder s none
     else if it.id == "ctx:like" then
       let targets := (activeTiles s).filter (fun t => s.selection.isSelected t.id)
       let s1 := targets.foldl (fun acc t => reduce acc (.toggleLike t.stem)) s
@@ -583,6 +683,8 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       onlyUi (reduce st .escape)
     else if eid == Ui.idViewerInspector then
       onlyUi (reduce st .toggleInspector)
+    else if eid == Ui.idViewerOpenFolder then
+      openTileFolder st st.viewerTileId
     else if eid == Ui.idViewerLike then
       toggleViewerLike st
     else if eid == Ui.idViewerPrev then
@@ -685,6 +787,7 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
   | .scroll x _ _ dy =>
     let isFinger := rt.wayland.axisSource == 1 || rt.wayland.axisSource == 2
     let nowMs := max st.nowMs m.lastEventMs.toNat
+    let ctrlOrSuper := (st.modsHeld &&& 0x0A) != 0
     if st.kitContextMenu.isSome then (m, none)
     else if st.kitPalette.isOpen then
       let filtered := st.kitPalette.filterItems (Ui.buildPaletteCatalog st)
@@ -693,6 +796,11 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       else onlyUi { st with kitPalette := kp }
         (if kp.selectedIdx == st.kitPalette.selectedIdx then none else some vp)
     else if st.viewerTileId.isSome then (m, none)
+    else if ctrlOrSuper && st.page == .photos && dy != 0 then
+      let step : Int := if dy < 0 then 20 else -20
+      let nextH := clampRowHeight (Int.toNat (max 0 (Int.ofNat st.rowHeightPx + step)))
+      if nextH == st.rowHeightPx then (m, none)
+      else onlyUi { st with rowHeightPx := nextH }
     else if st.sidebarOpen && x / (subPerPx : Int) < st.shellLayout.effectiveSidebarWidthPx then
       let sbLim := (rt.scrollRegions.find? (·.id == sidebarScrollId)).map (·.limitY) |>.getD m.sidebarLimitSub
       if sbLim == 0 then (m, none)
@@ -736,6 +844,25 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       let sp' := st.gridScroll.setOffsetSub lim off
       let clamped := min lim sp'.offsetSub
       onlyUi { st with scrollYSub := clamped, gridScroll := sp', gridScrollbar := st.gridScrollbar.onScrollMoved true nowMs, nowMs := nowMs }
+
+  | .pinchBegin _ _ _ =>
+    if st.kitContextMenu.isSome || st.kitPalette.isOpen || st.page != .photos || st.viewerTileId.isSome then (m, none)
+    else ({ m with pinchActive := true, pinchStartRowHeight := st.rowHeightPx }, none)
+
+  | .pinchUpdate _ _ _ _ scaleFixed256 _ =>
+    if st.kitContextMenu.isSome || st.kitPalette.isOpen || st.page != .photos || st.viewerTileId.isSome || scaleFixed256 <= 0 then
+      (m, none)
+    else
+      let baseH := if m.pinchActive then m.pinchStartRowHeight else st.rowHeightPx
+      let targetH := clampRowHeight ((baseH * scaleFixed256.toNat + 128) / 256)
+      if targetH == st.rowHeightPx then
+        ({ m with pinchActive := true, pinchStartRowHeight := baseH }, none)
+      else
+        ({ m with ui := { st with rowHeightPx := targetH }, pinchActive := true, pinchStartRowHeight := baseH }, some vp)
+
+  | .pinchEnd _ =>
+    if !m.pinchActive then (m, none)
+    else ({ m with pinchActive := false }, none)
 
   | .modifiers mods =>
     onlyUi { st with modsHeld := mods } none
@@ -793,6 +920,8 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
         match s1.viewerTileId with | some id => openTile s1 id | none => onlyUi s1
       else if (sym == 0x66 || sym == 0x46 || sym == 0x20) && st.viewerTileId.isSome then
         toggleViewerLike st
+      else if sym == 0x6F || sym == 0x4F then
+        openTileFolder st st.viewerTileId
       else if hasSuperOrCtrl && (sym == 0x62 || sym == 0x42) then
         onlyUi (reduce st .toggleSidebar)
       else if sym == 0x74 || sym == 0x54 then
@@ -914,10 +1043,23 @@ def runSelfTest : IO UInt32 := do
     IO.eprintln "FAIL: ContextMenu wheel or stale tab tile activation leaked"
     return 1
 
-  -- 4. Verify justified grid & Slot-0 `TwoTierImageBank`
+  -- 4. Verify justified grid, O(log N) binary search, context menu open-in-explorer, pinch zoom, & Slot-0 `TwoTierImageBank`
   let placed := layoutJustifiedGrid s0.cameraTiles 190 8 900
   if placed.length != s0.cameraTiles.length then
     IO.eprintln "FAIL: justified grid dropped tiles"
+    return 1
+  let placedArr := placed.toArray
+  if firstVisibleTileIdx placedArr 0 != 0 || firstVisibleTileIdx placedArr 99999 != placedArr.size then
+    IO.eprintln "FAIL: firstVisibleTileIdx bounds check failed"
+    return 1
+  let cmCheck := Ui.buildFujiContextMenu s0 100 100
+  if !cmCheck.items.any (·.id == "ctx:openFolder") then
+    IO.eprintln "FAIL: context menu missing ctx:openFolder (Open in File Explorer)"
+    return 1
+  let (mPinch0, _) := handleEvent rt { ui := s0 } (.pinchBegin (600 * 64) (400 * 64) 2)
+  let (mPinch1, pinchDmg) := handleEvent rt mPinch0 (.pinchUpdate (600 * 64) (400 * 64) 0 0 384 0)
+  if pinchDmg.isNone || mPinch1.ui.rowHeightPx <= s0.rowHeightPx then
+    IO.eprintln "FAIL: touchpad pinch-to-zoom did not scale grid rowHeightPx"
     return 1
   let demoBank := buildDemoBank
   let imgStore := demoBank.toImageStore none
@@ -925,7 +1067,7 @@ def runSelfTest : IO UInt32 := do
     IO.eprintln "FAIL: Fuji TwoTierImageBank Slot-0 sheet empty"
     return 1
 
-  IO.println s!"fuji-bridge-desktop self-test ok (tiles={placed.length}, serif={defaultFonts.editorialSerif}, lightSidebar=0xF6F6F4DB, rangeSelect=ok, idleDamage=0, paletteWheel=ok)"
+  IO.println s!"fuji-bridge-desktop self-test ok (tiles={placed.length}, serif={defaultFonts.editorialSerif}, lightSidebar=0xF6F6F4DB, rangeSelect=ok, idleDamage=0, paletteWheel=ok, pinchZoom=ok, openFolder=ok)"
   return 0
 
 private def openExtraFonts : IO Ui.ExtraFonts := do
@@ -1000,7 +1142,10 @@ def main (args : List String) : IO UInt32 := do
     let rt0 ← Runtime.openWindowRuntime rcfg "fuji-bridge" initModel
     let extraFonts ← openExtraFonts
     let qRef ← IO.mkRef (#[] : Array BgUpdate)
-    let bankRef ← IO.mkRef (TwoTierImageBank.create 64 8 256)
+    let bankRef ← IO.mkRef (TwoTierImageBank.create 256 8 256)
+    let gridCacheRef ← IO.mkRef ({} : GridCacheEntry)
+    let sidebarCacheRef ← IO.mkRef ({} : SidebarCacheEntry)
+    let thumbBatchInFlight ← IO.mkRef false
 
     let rt ← Runtime.withProducerWake fun wakeFd notify => do
       spawnCommand .refreshAll qRef bankRef notify
@@ -1011,6 +1156,15 @@ def main (args : List String) : IO UInt32 := do
         (fun rt => do
           let bank ← bankRef.get
           let curStore := bank.toImageStore (activeViewerImageKey rt.app.ui)
+          let (vw, _) := currentViewportLogical rt
+          let sh : ShellLayoutState := { rt.app.ui.shellLayout with sidebarVisible := rt.app.ui.sidebarOpen }
+          let mainW : Int := max 240 (vw - sh.effectiveSidebarWidthPx)
+          let gridW : Nat := (max 160 (mainW - 36)).toNat
+          let cachedGrid? ←
+            if rt.app.ui.page == .photos && rt.app.ui.viewerTileId.isNone then
+              some <$> getOrComputeGridCache gridCacheRef rt.app.ui gridW
+            else pure none
+          let cachedSbRows ← getOrComputeSidebarRows sidebarCacheRef rt.app.ui
           let rtUi : Runtime.RuntimeState FujiState :=
             { app := rt.app.ui
               wayland := rt.wayland
@@ -1030,7 +1184,7 @@ def main (args : List String) : IO UInt32 := do
               activeScrollbarDrag := rt.activeScrollbarDrag
               focusableOrder := rt.focusableOrder
               pressedEntity := rt.pressedEntity }
-          Ui.buildFrame rtUi extraFonts bank rt.app.spinnerPhase)
+          Ui.buildFrame rtUi extraFonts bank rt.app.spinnerPhase cachedGrid? (some cachedSbRows))
         (fun rt => do
           let mut model := rt.app
           let mut dmg : Damage := none
@@ -1064,6 +1218,44 @@ def main (args : List String) : IO UInt32 := do
             if nowMs >= model.lastSpinnerMs + 83 then
               model := { model with spinnerPhase := (model.spinnerPhase + 5) % 60, lastSpinnerMs := nowMs }
               dmg := some rt.viewportDeviceRect
+          -- On-demand viewport + directional thumbnail prefetching (fixes 64-tile cap on large rolls!)
+          if model.ui.page == .photos && model.ui.viewerTileId.isNone then
+            let busy ← thumbBatchInFlight.get
+            if !busy then
+              let (vw, vh) := currentViewportLogical rt
+              let sh : ShellLayoutState := { model.ui.shellLayout with sidebarVisible := model.ui.sidebarOpen }
+              let mainW : Int := max 240 (vw - sh.effectiveSidebarWidthPx)
+              let gridW : Nat := (max 160 (mainW - 36)).toNat
+              let cg ← getOrComputeGridCache gridCacheRef model.ui gridW
+              if !cg.placed.isEmpty then
+                let curBank ← bankRef.get
+                let scrollPx : Int := (min model.ui.scrollYSub gLim) / subPerPx
+                let viewH : Int := max 120 (vh - 97)
+                let scrollingUp := model.ui.scrollYSub < model.lastScrollYSub
+                let lookTop : Int := scrollPx - (if scrollingUp then 520 else 140)
+                let lookBot : Int := scrollPx + viewH + (if scrollingUp then 140 else 520)
+                let startIdx := firstVisibleTileIdx cg.placed lookTop
+                let mut missing : Array (String × Nat × Nat) := #[]
+                for idx in [startIdx:cg.placed.size] do
+                  let p := cg.placed[idx]!
+                  if (p.y : Int) > lookBot || missing.size >= 24 then break
+                  if let some t := cg.tilesById.get? p.id then
+                    if !t.thumbPath.isEmpty && t.thumbW > 0 && t.thumbH > 0 && !curBank.hasThumb t.thumbPath then
+                      missing := missing.push (t.thumbPath, t.thumbW, t.thumbH)
+                if !missing.isEmpty then
+                  thumbBatchInFlight.set true
+                  let batch := missing.toList
+                  let _ ← IO.asTask (prio := .dedicated) do
+                    try
+                      let mut anyLoaded := false
+                      for (path, w, h) in batch do
+                        let ok ← loadRgbaIntoBank bankRef path w h false
+                        if ok then anyLoaded := true
+                      if anyLoaded then
+                        pushUpdate qRef notify .thumbsLoaded
+                    finally
+                      thumbBatchInFlight.set false
+          model := { model with lastScrollYSub := model.ui.scrollYSub }
           if !model.pendingCmds.isEmpty then
             for c in model.pendingCmds do
               spawnCommand c qRef bankRef notify
