@@ -96,6 +96,12 @@ enum UiCmd {
     },
     Diagnostics,
     Backups,
+    SetSettings {
+        #[arg(long)]
+        auto_sync: Option<bool>,
+        #[arg(long)]
+        import_format: Option<String>,
+    },
     Stop,
 }
 
@@ -269,6 +275,13 @@ async fn handle_ui(action: UiCmd, cfg: &Config) -> Result<(), Box<dyn std::error
                 .and_then(|p| p.get("count"))
                 .and_then(|x| x.as_u64())
                 .unwrap_or(0);
+            let auto_sync = v.get("auto_sync").and_then(|x| x.as_bool()).unwrap_or(true);
+            let import_format = v.get("import_format").and_then(|x| x.as_str()).unwrap_or("jpg-raw");
+            let b2_syncing = v.get("b2_syncing").and_then(|x| x.as_bool()).unwrap_or(false);
+            let b2_done = v.get("b2_done").and_then(|x| x.as_u64()).unwrap_or(0);
+            let b2_total = v.get("b2_total").and_then(|x| x.as_u64()).unwrap_or(0);
+            let b2_speed_x10 = v.get("b2_speed_mbps_x10").and_then(|x| x.as_u64()).unwrap_or(0);
+            let b2_err = v.get("b2_last_error").and_then(|x| x.as_str()).unwrap_or("");
             println!("busy\t{}", if busy { 1 } else { 0 });
             println!("phase\t{}", sanitize(phase));
             println!("connected\t{}", if conn { 1 } else { 0 });
@@ -281,6 +294,13 @@ async fn handle_ui(action: UiCmd, cfg: &Config) -> Result<(), Box<dyn std::error
             println!("speed_mbps_x10\t{speed_x10}");
             println!("done_count\t{done_cnt}");
             println!("total_count\t{total_cnt}");
+            println!("auto_sync\t{}", if auto_sync { 1 } else { 0 });
+            println!("import_format\t{}", sanitize(import_format));
+            println!("b2_syncing\t{}", if b2_syncing { 1 } else { 0 });
+            println!("b2_done\t{b2_done}");
+            println!("b2_total\t{b2_total}");
+            println!("b2_speed_mbps_x10\t{b2_speed_x10}");
+            println!("b2_last_error\t{}", sanitize(b2_err));
         }
         UiCmd::Library { limit } => {
             let v = call_daemon_or_local(
@@ -624,6 +644,17 @@ async fn handle_ui(action: UiCmd, cfg: &Config) -> Result<(), Box<dyn std::error
                 }
             }
         }
+        UiCmd::SetSettings { auto_sync, import_format } => {
+            let mut obj = serde_json::Map::new();
+            if let Some(a) = auto_sync {
+                obj.insert("auto_sync".into(), serde_json::json!(a));
+            }
+            if let Some(f) = import_format {
+                obj.insert("import_format".into(), serde_json::json!(f));
+            }
+            let _ = call_daemon_or_local(cfg, "set_settings", serde_json::Value::Object(obj)).await?;
+            println!("ok");
+        }
         UiCmd::Stop => {
             let _ = call_daemon_or_local(cfg, "stop", serde_json::json!({})).await;
             println!("stopped");
@@ -694,7 +725,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 dry_run,
             )?;
             let folio_note = if !dry_run {
-                let fs = FolioHandoff::sync_dir(&cfg.photos_dir);
+                let fs = FolioHandoff::reconcile_b2(
+                    &cfg.photos_dir,
+                    &cfg.cache_dir,
+                    remote.as_deref().or(cfg.b2_remote.as_deref()),
+                );
                 if fs.ok { " · Folio synced" } else { "" }
             } else {
                 ""

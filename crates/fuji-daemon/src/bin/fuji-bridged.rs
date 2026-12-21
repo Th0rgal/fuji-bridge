@@ -51,6 +51,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    daemon.start_background_tasks();
     daemon.run_unix_server().await?;
     Ok(())
 }

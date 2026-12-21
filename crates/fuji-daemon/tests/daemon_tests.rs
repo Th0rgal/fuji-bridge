@@ -214,3 +214,70 @@ async fn safe_raf_offload_verifies_sha256_and_refetches_on_demand() {
     assert_eq!(fs::read(&raf1).unwrap(), raf1_bytes);
     assert!(idx.list_offloaded_rafs().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn daemon_persists_settings_and_reconciles_stems() {
+    let tmp = TempDir::new().unwrap();
+    let photos = tmp.path().join("photos");
+    let cache = tmp.path().join("cache");
+    fs::create_dir_all(&photos).unwrap();
+    fs::write(photos.join("DSCF3001.JPG"), b"fake-jpg-3001").unwrap();
+
+    let mut cfg = Config::default();
+    cfg.photos_dir = photos.clone();
+    cfg.cache_dir = cache.clone();
+    cfg.diagnostics_dir = tmp.path().join("diag");
+    cfg.backups_dir = tmp.path().join("backups");
+    cfg.b2_remote = Some("b2:th0rgal-archives/pictures/fuji".into());
+    let daemon = Arc::new(FujiDaemon::new(cfg.clone()));
+
+    let s0 = daemon
+        .dispatch(RpcRequest {
+            id: serde_json::json!(1),
+            method: "get_settings".into(),
+            params: serde_json::Value::Null,
+        })
+        .await
+        .result
+        .unwrap();
+    assert_eq!(s0["auto_sync"].as_bool(), Some(true));
+    assert_eq!(s0["import_format"].as_str(), Some("jpg-raw"));
+
+    let s1 = daemon
+        .dispatch(RpcRequest {
+            id: serde_json::json!(2),
+            method: "set_settings".into(),
+            params: serde_json::json!({ "auto_sync": false, "import_format": "jpg" }),
+        })
+        .await
+        .result
+        .unwrap();
+    assert_eq!(s1["auto_sync"].as_bool(), Some(false));
+    assert_eq!(s1["import_format"].as_str(), Some("jpg"));
+
+    // Re-opening a fresh daemon instance must retain persisted settings from SQLite.
+    let daemon2 = Arc::new(FujiDaemon::new(cfg));
+    let st = daemon2
+        .dispatch(RpcRequest {
+            id: serde_json::json!(3),
+            method: "status".into(),
+            params: serde_json::Value::Null,
+        })
+        .await
+        .result
+        .unwrap();
+    assert_eq!(st["auto_sync"].as_bool(), Some(false));
+    assert_eq!(st["import_format"].as_str(), Some("jpg"));
+
+    // Stem reconciliation marks matching local photo archived_b2 = 1.
+    let idx = PhotoIndex::open(&cache).unwrap();
+    let scanned = idx.scan_directory(&photos).unwrap();
+    assert_eq!(scanned.len(), 1);
+    assert!(!scanned[0].archived_b2);
+    let updated = idx
+        .mark_archived_by_stem("dscf3001", "b2:th0rgal-archives/pictures/fuji")
+        .unwrap();
+    assert_eq!(updated, 1);
+    let scanned2 = idx.scan_directory(&photos).unwrap();
+    assert!(scanned2[0].archived_b2);
+}

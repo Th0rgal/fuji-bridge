@@ -31,6 +31,21 @@ def ImportFormat.label : ImportFormat → String
   | .jpgAndRaw => "JPEG + RAF"
   | .rawOnly => "RAF Only"
 
+def ImportFormat.cycle : ImportFormat → ImportFormat
+  | .jpgAndRaw => .jpgOnly
+  | .jpgOnly => .rawOnly
+  | .rawOnly => .jpgAndRaw
+
+def ImportFormat.toCliArg : ImportFormat → String
+  | .jpgOnly => "jpg"
+  | .jpgAndRaw => "jpg-raw"
+  | .rawOnly => "raw"
+
+def ImportFormat.fromCliArg : String → ImportFormat
+  | "jpg" => .jpgOnly
+  | "raw" => .rawOnly
+  | _ => .jpgAndRaw
+
 inductive LibraryFilter where
   | all
   | rawOnly
@@ -136,6 +151,10 @@ structure FujiState where
   totalFiles : Nat := 0
   autoSyncEnabled : Bool := true
   b2SyncBusy : Bool := false
+  b2Done : Nat := 0
+  b2Total : Nat := 0
+  b2SpeedMbpsX10 : Nat := 0
+  b2LastError : String := ""
   offloadedRafsCount : Nat := 0
   offloadableRafBytes : Nat := 0
   usbCameraName : String := ""

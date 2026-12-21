@@ -63,6 +63,9 @@ def idBtnSpeedTest : EntityId := 36
 def idBtnFocus : EntityId := 37
 def idBtnAutoSync : EntityId := 38
 def idBtnOffloadRafs : EntityId := 39
+def idBtnCycleFmt : EntityId := 47
+def idBtnOpenFolio : EntityId := 48
+def idBatchStar : EntityId := 49
 def idViewerClose : EntityId := 40
 def idViewerPrev : EntityId := 41
 def idViewerNext : EntityId := 42
@@ -70,6 +73,7 @@ def idViewerInspector : EntityId := 43
 def idViewerLike : EntityId := 44
 def idViewerOpenFolder : EntityId := 45
 def idViewerFetchRaf : EntityId := 46
+def idViewerOpenFolio : EntityId := 51
 def idGridScroll : EntityId := 50
 def idTileBase : EntityId := 10000
 
@@ -293,9 +297,10 @@ private def activeSidebarId (st : FujiState) : String :=
   match st.page with
   | .photos => if st.tab == .camera then "tab:camera" else "tab:imported"
   | .recipes => "nav:recipes"
-  | .backup => "nav:backup"
-  | .diagnostics => "nav:diag"
+  | .backup | .diagnostics => "nav:backup"
 
+/-- Slim, Folio-aligned 4-item sidebar (`Camera Card`, `Local Library`, `Fuji Recipes`, `Sync & Storage`)
+    plus a single unified `B2 & Folio` cloud status footer. -/
 def buildFujiSidebarRows (st : FujiState) : Array SidebarRow := Id.run do
   let camTitle :=
     if !st.usbCameraName.isEmpty then truncateStr st.usbCameraName 18
@@ -315,6 +320,13 @@ def buildFujiSidebarRows (st : FujiState) : Array SidebarRow := Id.run do
     | some pct => s!"{pct}%"
     | none => ""
 
+  let unarchCount := (st.importedTiles.filter (fun t => !t.archivedB2)).length
+  let syncBadgeTxt :=
+    if st.b2SyncBusy && st.b2Total > 0 then s!"{st.b2Done}/{st.b2Total}"
+    else if unarchCount > 0 then s!"{unarchCount}↑"
+    else if st.offloadableRafBytes > 0 then formatBytes st.offloadableRafBytes
+    else ""
+
   let mut rows : Array SidebarRow := #[
     { widgetId := idTabCamera, id := "tab:camera", kind := .nav, title := camTitle, icon := linkIcon,
       isRunning := st.camera.busy, badgeText := camBadgeTxt, shortcut := battShortcut },
@@ -322,32 +334,16 @@ def buildFujiSidebarRows (st : FujiState) : Array SidebarRow := Id.run do
       badge := some st.importedTiles.length },
     { widgetId := idNavRecipes, id := "nav:recipes", kind := .nav, title := "Fuji Recipes", icon := "film",
       badge := if st.recipes.isEmpty then none else some st.recipes.length },
-    { widgetId := idNavBackup, id := "nav:backup", kind := .nav, title := "BLE Backup", icon := "cloud",
-      badge := if st.backups.isEmpty then none else some st.backups.length },
-    { widgetId := idNavDiagnostics, id := "nav:diag", kind := .nav, title := "Diagnostics", icon := "sliders" },
-    { widgetId := 9101, id := "sec:transfer", kind := .sectionHeader, title := "CAMERA TRANSFER" },
-    { widgetId := idBtnScanUsb, id := "act:scanUsb", kind := .item, title := "Scan USB-C Card", icon := "usb", shortcut := "S" },
-    { widgetId := idBtnBleWifi, id := "act:bleWifi", kind := .item, title := "BLE → Wi-Fi Wake", icon := "wifi", shortcut := "W" },
-    { widgetId := 9102, id := "sec:format", kind := .sectionHeader, title := "IMPORT FORMAT" },
-    { widgetId := idFmtJpg, id := "fmt:jpg", kind := .item, title := "JPEG Only", icon := if st.format == .jpgOnly then "check" else "photo" },
-    { widgetId := idFmtJpgRaw, id := "fmt:both", kind := .item, title := "JPEG + RAF", icon := if st.format == .jpgAndRaw then "check" else "film" },
-    { widgetId := idFmtRaw, id := "fmt:raw", kind := .item, title := "RAF Only", icon := if st.format == .rawOnly then "check" else "film" },
-    { widgetId := 9103, id := "sec:cloud", kind := .sectionHeader, title := "B2 & FOLIO SYNC" },
-    { widgetId := idBtnAutoSync, id := "act:autoSync", kind := .item, title := "Auto-Sync B2 & Folio",
-      icon := if st.autoSyncEnabled then "check" else "cloud",
-      shortcut := if st.autoSyncEnabled then "ON" else "OFF",
-      isRunning := st.b2SyncBusy },
-    { widgetId := idBtnOffloadRafs, id := "act:offloadRafs", kind := .item, title := "Free Local RAFs",
-      icon := "film",
-      badgeText :=
-        if st.offloadableRafBytes > 0 then formatBytes st.offloadableRafBytes
-        else if st.offloadedRafsCount > 0 then s!"{st.offloadedRafsCount} in B2"
-        else "" }
+    { widgetId := idNavBackup, id := "nav:backup", kind := .nav, title := "Sync & Storage", icon := "cloud",
+      isRunning := st.b2SyncBusy, badgeText := syncBadgeTxt }
   ]
 
-  let unarchCount := (st.importedTiles.filter (fun t => !t.archivedB2)).length
   let b2Title :=
-    if st.b2SyncBusy then "Syncing B2 & Folio…"
+    if st.b2SyncBusy then
+      if st.b2Total > 0 && st.b2SpeedMbpsX10 > 0 then
+        s!"Syncing {st.b2Done}/{st.b2Total} · {st.b2SpeedMbpsX10 / 10}.{st.b2SpeedMbpsX10 % 10} MB/s"
+      else if st.b2Total > 0 then s!"Syncing {st.b2Done}/{st.b2Total}…"
+      else "Syncing B2 & Folio…"
     else if st.b2Remote.isEmpty then "B2 & Folio · Local"
     else if unarchCount > 0 then s!"Sync {unarchCount} to B2 & Folio"
     else s!"B2 & Folio · {st.archivedCount} synced"
@@ -373,12 +369,15 @@ private def buildFujiStageTopbar (theme : LeanUI.Theme) (st : FujiState)
     match st.page with
     | .photos => if st.tab == .camera then st.camera.cameraName else "Local Fuji Library"
     | .recipes => "MakerNote Recipes"
-    | .backup => "BLE Settings Backup"
-    | .diagnostics => "Hardware Diagnostics"
+    | .backup | .diagnostics => "Sync & Storage"
   let subStr :=
-    if selCount > 0 then s!"{selCount} selected · {st.format.label}"
+    if selCount > 0 then s!"{selCount} selected"
+    else if st.b2SyncBusy && st.b2Total > 0 then
+      s!"Syncing {st.b2Done}/{st.b2Total} to B2 & Folio…"
     else if st.camera.speedMbpsX10 > 0 then
       s!"{st.camera.speedMbpsX10 / 10}.{st.camera.speedMbpsX10 % 10} MB/s · {st.camera.phase}"
+    else if !st.usbCameraName.isEmpty && st.tab == .camera && st.cameraTiles.isEmpty then
+      s!"{st.usbCameraName} connected · ready to scan"
     else st.camera.phase
 
   let unarchCount := (st.importedTiles.filter (fun t => !t.archivedB2)).length
@@ -389,69 +388,54 @@ private def buildFujiStageTopbar (theme : LeanUI.Theme) (st : FujiState)
   ]
   let activeFltId := match st.filter with | .all => "all" | .rawOnly => "raw" | .unarchivedB2 => "unarch"
   let centerNodes : List WidgetNode :=
-    if st.page == .photos && stageW >= 740 then
+    if st.page == .photos && selCount == 0 && stageW >= 740 then
       [buildSegmentedTabs theme filterTabs activeFltId hovered]
     else []
 
-  let linkBadge : List WidgetNode :=
-    if stageW >= 860 then
-      let linkTxt :=
-        if st.camera.link == .usb || !st.usbCameraName.isEmpty then
-          match st.camera.batteryPct with
-          | some p => s!"USB-C · {p}%"
-          | none => "USB-C · Ready"
-        else if st.camera.link == .wifi then "Wi-Fi PTP"
-        else "Idle"
-      let tint := if st.camera.link != .none || !st.usbCameraName.isEmpty then some theme.palette.success else none
-      [buildMetricBadge theme linkTxt "usb" tint]
-    else []
-
-  let primaryCta : WidgetNode :=
-    if st.camera.busy && selCount == 0 then
-      buildActionPill theme {
-        widgetId := idBtnStop
-        label := if st.previewRunning then "Stop Scan" else "Stop"
-        icon := "close"
-        variant := .danger
-        hovered := hovered == some idBtnStop }
-    else if selCount > 0 then
-      buildActionPill theme {
-        widgetId := idBtnImport
-        label := s!"Import {selCount}"
-        icon := "download"
-        variant := .primary
-        hovered := hovered == some idBtnImport }
-    else if st.tab == .camera && st.cameraTiles.isEmpty then
-      buildActionPill theme {
-        widgetId := idBtnScanUsb
-        label := "Scan Card"
-        icon := "camera"
-        variant := .primary
-        hovered := hovered == some idBtnScanUsb }
-    else
-      buildActionPill theme {
-        widgetId := idBtnImport
-        label := "Import All"
-        icon := "download"
-        variant := .primary
-        hovered := hovered == some idBtnImport }
-
-  let syncPill : List WidgetNode :=
-    if stageW >= 780 then
-      let (lbl, ic, var) :=
-        if st.b2SyncBusy then ("Syncing…", "sync", PillVariant.quiet)
-        else if unarchCount > 0 then (s!"Sync {unarchCount}", "upload", PillVariant.primary)
-        else if !st.b2Remote.isEmpty then ("B2 ✓", "cloud", PillVariant.quiet)
-        else ("Sync Folio", "cloud", PillVariant.quiet)
-      [buildActionPill theme { widgetId := idBtnArchiveB2, label := lbl, icon := ic, variant := var, hovered := hovered == some idBtnArchiveB2 }]
-    else []
-
   let trailNodes : List WidgetNode :=
-    linkBadge ++ syncPill ++
-    [ primaryCta
-    , buildActionPill theme { widgetId := idBtnRefresh, icon := "refresh", variant := .quiet, hovered := hovered == some idBtnRefresh }
-    , buildActionPill theme { widgetId := idBtnTheme, icon := if st.theme.isDark then "sun" else "moon", variant := .quiet, hovered := hovered == some idBtnTheme }
-    ]
+    if st.page == .photos && selCount > 0 then
+      if st.tab == .camera then
+        [ buildActionPill theme { widgetId := idBtnCycleFmt, label := st.format.label, icon := "sliders", variant := .subtle, hovered := hovered == some idBtnCycleFmt }
+        , buildActionPill theme { widgetId := idBtnImport, label := s!"Import {selCount}", icon := "download", variant := .primary, hovered := hovered == some idBtnImport }
+        , buildActionPill theme { widgetId := idBtnStop, label := "Clear", icon := "close", variant := .quiet, hovered := hovered == some idBtnStop }
+        , buildActionPill theme { widgetId := idBtnTheme, icon := if st.theme.isDark then "sun" else "moon", variant := .quiet, hovered := hovered == some idBtnTheme }
+        ]
+      else
+        [ buildActionPill theme { widgetId := idBatchStar, label := "Star", icon := "heart", variant := .subtle, hovered := hovered == some idBatchStar }
+        , buildActionPill theme { widgetId := idBtnArchiveB2, label := "Sync", icon := "upload", variant := .subtle, hovered := hovered == some idBtnArchiveB2 }
+        , buildActionPill theme { widgetId := idBtnOffloadRafs, label := "Free RAFs", icon := "cloud", variant := .subtle, hovered := hovered == some idBtnOffloadRafs }
+        , buildActionPill theme { widgetId := idBtnOpenFolio, label := "Folio", icon := "photo", variant := .primary, hovered := hovered == some idBtnOpenFolio }
+        , buildActionPill theme { widgetId := idBtnStop, icon := "close", variant := .quiet, hovered := hovered == some idBtnStop }
+        ]
+    else if st.page == .photos && st.tab == .camera then
+      let fmtPill :=
+        if stageW >= 760 then
+          [buildActionPill theme { widgetId := idBtnCycleFmt, label := st.format.label, icon := "sliders", variant := .subtle, hovered := hovered == some idBtnCycleFmt }]
+        else []
+      let cta :=
+        if st.camera.busy then
+          buildActionPill theme { widgetId := idBtnStop, label := if st.previewRunning then "Stop Scan" else "Stop", icon := "close", variant := .danger, hovered := hovered == some idBtnStop }
+        else if st.cameraTiles.isEmpty then
+          buildActionPill theme { widgetId := idBtnScanUsb, label := "Scan Card", icon := "camera", variant := .primary, hovered := hovered == some idBtnScanUsb }
+        else
+          buildActionPill theme { widgetId := idBtnImport, label := "Import All", icon := "download", variant := .primary, hovered := hovered == some idBtnImport }
+      fmtPill ++
+      [ cta
+      , buildActionPill theme { widgetId := idBtnBleWifi, icon := "wifi", variant := .quiet, hovered := hovered == some idBtnBleWifi }
+      , buildActionPill theme { widgetId := idBtnTheme, icon := if st.theme.isDark then "sun" else "moon", variant := .quiet, hovered := hovered == some idBtnTheme }
+      ]
+    else
+      let primaryBtn :=
+        if st.b2SyncBusy then
+          buildActionPill theme { widgetId := idBtnArchiveB2, label := if st.b2Total > 0 then s!"Syncing {st.b2Done}/{st.b2Total}" else "Syncing…", icon := "sync", variant := .subtle, hovered := hovered == some idBtnArchiveB2 }
+        else if unarchCount > 0 then
+          buildActionPill theme { widgetId := idBtnArchiveB2, label := s!"Sync {unarchCount}", icon := "upload", variant := .primary, hovered := hovered == some idBtnArchiveB2 }
+        else
+          buildActionPill theme { widgetId := idBtnOpenFolio, label := "Open in Folio", icon := "photo", variant := .primary, hovered := hovered == some idBtnOpenFolio }
+      [ primaryBtn
+      , buildActionPill theme { widgetId := idBtnRefresh, icon := "refresh", variant := .quiet, hovered := hovered == some idBtnRefresh }
+      , buildActionPill theme { widgetId := idBtnTheme, icon := if st.theme.isDark then "sun" else "moon", variant := .quiet, hovered := hovered == some idBtnTheme }
+      ]
 
   buildStageTopbar theme stageW titleStr subStr leadNodes centerNodes trailNodes
 
@@ -502,8 +486,10 @@ def buildFrame (rt : Runtime.RuntimeState FujiState) (fonts : ExtraFonts)
       | none => "Photo Viewer"
     b ← drawText b headFont 16 20 28 0xF4F4F5FF vTitle
     if curTile.any (·.rawOffloaded) then
-      b ← drawButton b rt.primaryFont idViewerFetchRaf (stageW - 538) 8 92 28 "↓ Fetch RAF"
+      b ← drawButton b rt.primaryFont idViewerFetchRaf (stageW - 622) 8 92 28 "↓ Fetch RAF"
             (hov == some idViewerFetchRaf) 0x1E2630FF 0x2A3644FF 0x4A7AA8FF 0xE6F2FFFF 11 6
+    b ← drawButton b rt.primaryFont idViewerOpenFolio (stageW - 522) 8 76 28 "Folio"
+          (hov == some idViewerOpenFolio) 0x1E1E20FF 0x2C2C2EFF 0x333336FF 0xF4F4F5FF 11 6
     b ← drawButton b rt.primaryFont idViewerOpenFolder (stageW - 438) 8 84 28 "Folder (O)"
           (hov == some idViewerOpenFolder) 0x1E1E20FF 0x2C2C2EFF 0x333336FF 0xF4F4F5FF 11 6
     b ← drawButton b rt.primaryFont idViewerLike (stageW - 346) 8 88 28
@@ -790,58 +776,73 @@ def buildFrame (rt : Runtime.RuntimeState FujiState) (fonts : ExtraFonts)
       if !sbPrims.isEmpty then
         b := { b with prims := b.prims ++ sbPrims }
 
-  | .backup =>
+  | .backup | .diagnostics =>
     let cx := mainX + 24
-    let cy := topH + 22
-    let cw := min 680 (mainW - 48)
-    b ← drawText b headFont 22 cx (cy + 20) pal.fgStrong "Camera Settings Backup (BLE)"
-    let cardY := cy + 36
-    b := pushQuad b cx cardY cw 132 pal.surface 10 1 pal.border
-    b ← drawText b rt.semiboldFont 14 (cx + 18) (cardY + 28) pal.fgStrong "Fujifilm BLE Settings Snapshot (~33 KB)"
+    let cy := topH + 20
+    let cw := min 760 (mainW - 48)
+    let unarchCount := (st.importedTiles.filter (fun t => !t.archivedB2)).length
+    b ← drawText b headFont 22 cx (cy + 20) pal.fgStrong "Sync, Storage & Tools"
+
+    -- Card 1: Backblaze B2 & Folio Auto-Sync (daemon-owned with backoff retry)
+    let c1Y := cy + 36
+    b := pushQuad b cx c1Y cw 122 pal.surface 10 1 pal.border
+    b ← drawText b rt.semiboldFont 14 (cx + 18) (c1Y + 26) pal.fgStrong "Backblaze B2 & Folio Photos Sync"
+    let remoteTxt := if st.b2Remote.isEmpty then "Not configured (local Folio sync only)" else st.b2Remote
+    let statsTxt := s!"{remoteTxt}  ·  {st.archivedCount}/{max st.totalFiles st.importedTiles.length} archived  ·  {unarchCount} pending"
+    b ← drawText b rt.monoFont 11 (cx + 18) (c1Y + 48) pal.fgMuted (truncateStr statsTxt 88) "tnum"
+    if !st.b2LastError.isEmpty then
+      b ← drawText b rt.monoFont 10 (cx + 18) (c1Y + 64) pal.bad (truncateStr s!"Last error: {st.b2LastError}" 90)
+    b ← drawButton b rt.semiboldFont idBtnArchiveB2 (cx + 18) (c1Y + 74) 172 34
+          (if st.b2SyncBusy then "Syncing…" else "Sync Now to B2 & Folio")
+          (hov == some idBtnArchiveB2) primaryBtnBg primaryBtnHov 0 primaryBtnFg 12 7
+    b ← drawButton b rt.primaryFont idBtnAutoSync (cx + 200) (c1Y + 74) 168 34
+          (if st.autoSyncEnabled then "Auto-Sync: ON" else "Auto-Sync: OFF")
+          (hov == some idBtnAutoSync) pal.surfaceElevated hoverBg (if st.autoSyncEnabled then pal.good else pal.border) pal.fgStrong 12 7
+    b ← drawButton b rt.primaryFont idBtnOpenFolio (cx + 378) (c1Y + 74) 140 34 "Open in Folio"
+          (hov == some idBtnOpenFolio) pal.surfaceElevated hoverBg pal.border pal.fgStrong 12 7
+
+    -- Card 2: Safe Local RAF Offload (verified in B2)
+    let c2Y := c1Y + 136
+    b := pushQuad b cx c2Y cw 112 pal.surface 10 1 pal.border
+    b ← drawText b rt.semiboldFont 14 (cx + 18) (c2Y + 26) pal.fgStrong "Local Disk & Safe RAF Offload"
+    let offloadDesc :=
+      s!"Reclaimable: {formatBytes st.offloadableRafBytes}  ·  Already in B2 cloud: {st.offloadedRafsCount} RAF(s)  (keeps local JPEGs & Folio intact)"
+    b ← drawText b rt.monoFont 11 (cx + 18) (c2Y + 48) pal.fgMuted (truncateStr offloadDesc 88) "tnum"
+    b ← drawButton b rt.primaryFont idBtnOffloadRafs (cx + 18) (c2Y + 66) 240 34
+          (if st.offloadableRafBytes > 0 then s!"Free Local RAFs ({formatBytes st.offloadableRafBytes})" else "Free Local RAFs (verified in B2)")
+          (hov == some idBtnOffloadRafs) pal.surfaceElevated hoverBg pal.border pal.fgStrong 12 7
+
+    -- Card 3: BLE Camera Settings Backup + Hardware Diagnostics
+    let c3Y := c2Y + 126
+    b := pushQuad b cx c3Y cw 114 pal.surface 10 1 pal.border
+    b ← drawText b rt.semiboldFont 14 (cx + 18) (c3Y + 26) pal.fgStrong "Camera Maintenance (BLE Backup & USB Diagnostics)"
     let bleTxt :=
-      if !st.bleCameraName.isEmpty then s!"Nearby camera: {st.bleCameraName} [{st.bleCameraAddr}]"
-      else "Turn on Bluetooth on your X100VI / X-T5 to back up custom recipes & Q-menu settings."
-    b ← drawText b rt.primaryFont 12 (cx + 18) (cardY + 52) pal.fgMuted (truncateStr bleTxt 84)
-    b ← drawButton b rt.semiboldFont idBtnBackupRun (cx + 18) (cardY + 76) 220 36 "Download Settings Backup"
-          (hov == some idBtnBackupRun) primaryBtnBg primaryBtnHov 0 primaryBtnFg 13 8
+      if !st.bleCameraName.isEmpty then s!"Nearby BLE: {st.bleCameraName} [{st.bleCameraAddr}]  ·  Saved backups: {st.backups.length}"
+      else s!"Saved BLE backups: {st.backups.length}  ·  USB: {if st.usbCameraName.isEmpty then "none" else st.usbCameraName}"
+    b ← drawText b rt.monoFont 11 (cx + 18) (c3Y + 48) pal.fgMuted (truncateStr bleTxt 88) "tnum"
+    b ← drawButton b rt.primaryFont idBtnBackupRun (cx + 18) (c3Y + 66) 174 34 "BLE Settings Backup"
+          (hov == some idBtnBackupRun) pal.surfaceElevated hoverBg pal.border pal.fgStrong 12 7
+    b ← drawButton b rt.primaryFont idBtnCompareRun (cx + 202) (c3Y + 66) 176 34 "VirtualBody Compare"
+          (hov == some idBtnCompareRun) pal.surfaceElevated hoverBg pal.border pal.fgStrong 12 7
+    b ← drawButton b rt.primaryFont idBtnSpeedTest (cx + 388) (c3Y + 66) 148 34 "USB Speed Test"
+          (hov == some idBtnSpeedTest) pal.surfaceElevated hoverBg pal.border pal.fgStrong 12 7
 
-    b ← drawText b rt.primaryFont 11 (cx + 4) (cardY + 162) pal.fgSubtle s!"SAVED BACKUPS ({st.backups.length})"
-    let mut bkY := cardY + 178
-    if st.backups.isEmpty then
-      b ← drawText b rt.monoFont 12 (cx + 4) (bkY + 16) pal.fgMuted "No backups saved yet in ~/.local/share/fuji-bridge/backups/"
-    else
-      for bk in st.backups do
-        b := pushQuad b cx bkY cw 44 pal.surface 8 1 pal.border
-        b ← drawText b rt.monoFont 12 (cx + 16) (bkY + 27) pal.fgStrong bk.name
-        b ← drawText b rt.monoFont 11 (cx + cw - 90) (bkY + 27) pal.fgMuted (formatBytes bk.sizeBytes) "tnum"
-        bkY := bkY + 52
-
-  | .diagnostics =>
-    let dx := mainX + 20
-    let dy := topH + 20
-    let dw := mainW - 40
-    b ← drawText b headFont 22 dx (dy + 20) pal.fgStrong "Hardware & Protocol Diagnostics"
-    let btnY := dy + 36
-    b ← drawButton b rt.primaryFont idBtnCompareRun dx btnY 196 32 "Run VirtualBody Compare"
-          (hov == some idBtnCompareRun) pal.surface hoverBg pal.border pal.fgStrong 12 7
-    b ← drawButton b rt.primaryFont idBtnSpeedTest (dx + 206) btnY 174 32 "Run USB Speed Test"
-          (hov == some idBtnSpeedTest) pal.surface hoverBg pal.border pal.fgStrong 12 7
-    b ← drawButton b rt.primaryFont idBtnRefresh (dx + 390) btnY 100 32 "Refresh"
-          (hov == some idBtnRefresh) pal.surface hoverBg pal.border pal.fgMuted 12 7
-    let termY := btnY + 46
-    let termH := max 120 (vh - termY - 20)
-    b := pushQuad b dx termY dw termH pal.surface 10 1 pal.border
-    b := { b with prims := b.prims.push (.clipPush (devRect sc dx termY dw termH)) }
-    let mut ly := termY + 24
-    for line in st.diagLines do
-      if ly < termY + termH - 8 then
-        let col :=
-          if line.startsWith "OK" || line.startsWith "USB" then pal.good
-          else if line.startsWith "ERR" || line.startsWith "FAIL" then pal.bad
-          else pal.fg
-        b ← drawText b rt.monoFont 12 (dx + 16) ly col (truncateStr line 110)
-      ly := ly + 20
-    b := { b with prims := b.prims.push .clipPop }
+    if !st.diagLines.isEmpty then
+      let termY := c3Y + 128
+      let termH := max 80 (vh - termY - 16)
+      if termH >= 80 then
+        b := pushQuad b cx termY cw termH pal.surface 10 1 pal.border
+        b := { b with prims := b.prims.push (.clipPush (devRect sc cx termY cw termH)) }
+        let mut ly := termY + 22
+        for line in st.diagLines do
+          if ly < termY + termH - 8 then
+            let col :=
+              if line.startsWith "OK" || line.startsWith "USB" then pal.good
+              else if line.startsWith "ERR" || line.startsWith "FAIL" then pal.bad
+              else pal.fg
+            b ← drawText b rt.monoFont 11 (cx + 14) ly col (truncateStr line 104)
+          ly := ly + 18
+        b := { b with prims := b.prims.push .clipPop }
 
   let sbSel := ({} : SelectionState String).plainClick (activeSidebarId st)
   let stageTopbar := buildFujiStageTopbar theme st mainW.toNat hov
