@@ -118,6 +118,26 @@ theorem layoutRow_non_overlapping (tiles : List PhotoTile) (y targetH gap contai
   intro a b hab
   omega
 
+theorem firstVisibleTileIdxAux_le_hi (tiles : Array PlacedTile) (minBottomY : Int)
+    (lo hi : Nat) (h : lo ≤ hi) :
+    firstVisibleTileIdxAux tiles minBottomY lo hi ≤ hi := by
+  unfold firstVisibleTileIdxAux
+  split
+  · next hlt =>
+    dsimp only
+    split
+    · exact firstVisibleTileIdxAux_le_hi tiles minBottomY _ hi (by omega)
+    · have := firstVisibleTileIdxAux_le_hi tiles minBottomY lo (lo + (hi - lo) / 2) (by omega)
+      omega
+  · exact h
+termination_by hi - lo
+decreasing_by all_goals omega
+
+/-- Binary search for the first visible tile never exceeds `tiles.size`. -/
+theorem firstVisibleTileIdx_le_size (tiles : Array PlacedTile) (minBottomY : Int) :
+    firstVisibleTileIdx tiles minBottomY ≤ tiles.size :=
+  firstVisibleTileIdxAux_le_hi tiles minBottomY 0 tiles.size (Nat.zero_le _)
+
 /-- Negative mutant witness: an unclamped zoom `h + 1000` violates `<= maxRowHeightPx`. -/
 theorem mutant_unclamped_zoom_violates_bound :
     ∃ h : Nat, h + 1000 > maxRowHeightPx := ⟨0, by decide⟩

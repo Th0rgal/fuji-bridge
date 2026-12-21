@@ -459,4 +459,61 @@ def syncFolioLike (tile : PhotoTile) (liked : Bool) : IO (Except String String) 
   | .error e =>
     return .error s!"Folio hub sync failed: {e}"
 
+private def parentDirOf (path : String) : String :=
+  let fp : System.FilePath := path
+  match fp.parent with
+  | some p => let s := p.toString; if s.isEmpty then "." else s
+  | none => "."
+
+/-- Open a photo's containing folder in the system file explorer, highlighting the exact file via
+    FreeDesktop `org.freedesktop.FileManager1.ShowItems` when available and falling back to `xdg-open`. -/
+def openInFolder (tile : PhotoTile) (photosDir : String) : IO (Except String String) := do
+  let localFile? : Option String ← do
+    if !tile.filePath.isEmpty && (← System.FilePath.pathExists tile.filePath) then
+      pure (some tile.filePath)
+    else if !tile.rawPath.isEmpty && (← System.FilePath.pathExists tile.rawPath) then
+      pure (some tile.rawPath)
+    else
+      pure none
+  match localFile? with
+  | some targetPath =>
+    let fileUri := s!"file://{targetPath}"
+    let dbusOk ←
+      try
+        let res ← IO.Process.output {
+          cmd := "dbus-send"
+          args := #[
+            "--session", "--dest=org.freedesktop.FileManager1", "--type=method_call",
+            "/org/freedesktop/FileManager1", "org.freedesktop.FileManager1.ShowItems",
+            s!"array:string:{fileUri}", "string:"
+          ]
+        }
+        pure (res.exitCode == 0)
+      catch _ =>
+        pure false
+    if dbusOk then
+      return .ok s!"Opened {tile.stem} in file explorer"
+    let dir := parentDirOf targetPath
+    try
+      let _ ← IO.Process.spawn { cmd := "xdg-open", args := #[dir] }
+      return .ok s!"Opened folder {dir}"
+    catch e =>
+      return .error s!"Failed to open folder {dir}: {e}"
+  | none =>
+    let fallbackDir ←
+      if !photosDir.isEmpty && (← System.FilePath.pathExists photosDir) then
+        pure photosDir
+      else
+        let home := (← IO.getEnv "HOME").getD ""
+        let d1 := s!"{home}/Pictures/fuji"
+        if !home.isEmpty && (← System.FilePath.pathExists d1) then pure d1
+        else pure home
+    if fallbackDir.isEmpty then
+      return .error s!"{tile.stem} is on the camera card (import it first)"
+    try
+      let _ ← IO.Process.spawn { cmd := "xdg-open", args := #[fallbackDir] }
+      return .ok s!"Opened library folder {fallbackDir}"
+    catch e =>
+      return .error s!"Failed to open folder {fallbackDir}: {e}"
+
 end FujiDesktop
