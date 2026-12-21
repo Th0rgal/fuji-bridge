@@ -61,12 +61,15 @@ def idBtnBackupRun : EntityId := 34
 def idBtnCompareRun : EntityId := 35
 def idBtnSpeedTest : EntityId := 36
 def idBtnFocus : EntityId := 37
+def idBtnAutoSync : EntityId := 38
+def idBtnOffloadRafs : EntityId := 39
 def idViewerClose : EntityId := 40
 def idViewerPrev : EntityId := 41
 def idViewerNext : EntityId := 42
 def idViewerInspector : EntityId := 43
 def idViewerLike : EntityId := 44
 def idViewerOpenFolder : EntityId := 45
+def idViewerFetchRaf : EntityId := 46
 def idGridScroll : EntityId := 50
 def idTileBase : EntityId := 10000
 
@@ -113,7 +116,11 @@ def buildPaletteCatalog (st : FujiState) : Array PaletteItem := Id.run do
     { id := "page:recipes", title := "Open Fujifilm MakerNote Recipes", subtitle := s!"{st.recipes.length} film simulation recipes", icon := "film", shortcut := "R" },
     { id := "page:backup", title := "Open BLE Camera Settings Backup", subtitle := "~33 KB camera & custom Q-menu snapshot", icon := "cloud", shortcut := "B" },
     { id := "page:diag", title := "Open Hardware & PTP Diagnostics", subtitle := "USB speed benchmark & VirtualBody compare", icon := "sliders", shortcut := "D" },
-    { id := "cmd:b2", title := "Archive Library to Backblaze B2 (Dry-Run)", subtitle := "Verify content-addressed SHA-256 vault", icon := "upload", shortcut := "A" },
+    { id := "cmd:b2", title := "Sync Library to Backblaze B2 & Folio", subtitle := "Upload new JPEG/RAF + SHA256SUMS and index in Folio", icon := "upload", shortcut := "A" },
+    { id := "cmd:b2Dry", title := "Verify Backblaze B2 Archive (Dry Run)", subtitle := "Check pending B2 uploads without transferring", icon := "cloud", shortcut := "" },
+    { id := "cmd:offloadRafs", title := "Free Local RAFs (verified in B2)", subtitle := if st.offloadableRafBytes > 0 then s!"Reclaim {formatBytes st.offloadableRafBytes} (keeps JPEGs & Folio)" else "Verify B2 SHA-256 before freeing local .RAF files", icon := "trash", shortcut := "" },
+    { id := "cmd:toggleAutoSync", title := s!"Auto-Sync B2 & Folio: {if st.autoSyncEnabled then "Turn Off" else "Turn On"}", subtitle := "Automatically sync imported shots to Folio & Backblaze B2", icon := "sync", shortcut := "" },
+    { id := "cmd:openFolio", title := "Open in Folio Photos", subtitle := "View Fuji shots in Folio Photos Desktop", icon := "photo", shortcut := "" },
     { id := "cmd:refresh", title := "Refresh Library & Camera Status", subtitle := "Re-probe USB-C & BLE cameras", icon := "refresh", shortcut := "F5" }
   ]
   for t in (activeTiles st).take 8 do
@@ -129,11 +136,20 @@ def buildPaletteCatalog (st : FujiState) : Array PaletteItem := Id.run do
 def buildFujiContextMenu (st : FujiState) (x y : Int) : ContextMenuState :=
   let count := max 1 st.selection.count
   let suffix := if count > 1 then s!" ({count})" else ""
+  let selTile? :=
+    st.selection.primary.orElse (fun _ => st.selection.selected.head?)
+      |>.bind (fun tid => (activeTiles st).find? (·.id == tid))
   let fmtSub : Array MenuItem := #[
     MenuItem.action "fmt:jpg" "JPEG Only" "photo" "" (checked := st.format == .jpgOnly),
     MenuItem.action "fmt:both" "JPEG + RAF" "film" "" (checked := st.format == .jpgAndRaw),
     MenuItem.action "fmt:raw" "RAF Only" "film" "" (checked := st.format == .rawOnly)
   ]
+  let rafItems : Array MenuItem :=
+    if selTile?.any (·.rawOffloaded) then
+      #[MenuItem.action "ctx:fetchRaf" "Download RAF from B2" "download" ""]
+    else if selTile?.any (fun t => t.hasRaw && t.archivedB2) then
+      #[MenuItem.action "ctx:offloadRaf" ("Free Local RAF" ++ suffix ++ " (in B2)") "cloud" ""]
+    else #[]
   { x := x
     y := y
     items := #[
@@ -141,12 +157,15 @@ def buildFujiContextMenu (st : FujiState) (x y : Int) : ContextMenuState :=
       MenuItem.folderSubmenu "ctx:fmt" "Import Format" fmtSub "sliders",
       MenuItem.separator,
       MenuItem.action "ctx:open" "Open Preview" "expand" "↵",
+      MenuItem.action "ctx:openFolio" "Open in Folio Photos" "photo" "",
       MenuItem.action "ctx:openFolder" "Open in File Explorer" "folder-open" "O",
       MenuItem.action "ctx:like" ("Star" ++ suffix ++ " in Folio") "heart" "F",
       MenuItem.separator,
+      MenuItem.action "ctx:b2" "Sync to B2 & Folio" "upload" "A"
+    ] ++ rafItems ++ #[
+      MenuItem.separator,
       MenuItem.action "ctx:scanUsb" "Rescan USB-C Card" "usb" "S",
-      MenuItem.action "ctx:bleWifi" "BLE → Wi-Fi Wake" "wifi" "W",
-      MenuItem.action "ctx:b2" "Verify B2 Archive" "cloud" "A"
+      MenuItem.action "ctx:bleWifi" "BLE → Wi-Fi Wake" "wifi" "W"
     ] }
 
 -- =============================================================================
@@ -312,18 +331,33 @@ def buildFujiSidebarRows (st : FujiState) : Array SidebarRow := Id.run do
     { widgetId := 9102, id := "sec:format", kind := .sectionHeader, title := "IMPORT FORMAT" },
     { widgetId := idFmtJpg, id := "fmt:jpg", kind := .item, title := "JPEG Only", icon := if st.format == .jpgOnly then "check" else "photo" },
     { widgetId := idFmtJpgRaw, id := "fmt:both", kind := .item, title := "JPEG + RAF", icon := if st.format == .jpgAndRaw then "check" else "film" },
-    { widgetId := idFmtRaw, id := "fmt:raw", kind := .item, title := "RAF Only", icon := if st.format == .rawOnly then "check" else "film" }
+    { widgetId := idFmtRaw, id := "fmt:raw", kind := .item, title := "RAF Only", icon := if st.format == .rawOnly then "check" else "film" },
+    { widgetId := 9103, id := "sec:cloud", kind := .sectionHeader, title := "B2 & FOLIO SYNC" },
+    { widgetId := idBtnAutoSync, id := "act:autoSync", kind := .item, title := "Auto-Sync B2 & Folio",
+      icon := if st.autoSyncEnabled then "check" else "cloud",
+      shortcut := if st.autoSyncEnabled then "ON" else "OFF",
+      isRunning := st.b2SyncBusy },
+    { widgetId := idBtnOffloadRafs, id := "act:offloadRafs", kind := .item, title := "Free Local RAFs",
+      icon := "film",
+      badgeText :=
+        if st.offloadableRafBytes > 0 then formatBytes st.offloadableRafBytes
+        else if st.offloadedRafsCount > 0 then s!"{st.offloadedRafsCount} in B2"
+        else "" }
   ]
 
+  let unarchCount := (st.importedTiles.filter (fun t => !t.archivedB2)).length
   let b2Title :=
-    if st.b2Remote.isEmpty then "B2 Archive · Local"
-    else s!"B2 Vault · {st.archivedCount}/{max st.totalFiles st.importedTiles.length}"
+    if st.b2SyncBusy then "Syncing B2 & Folio…"
+    else if st.b2Remote.isEmpty then "B2 & Folio · Local"
+    else if unarchCount > 0 then s!"Sync {unarchCount} to B2 & Folio"
+    else s!"B2 & Folio · {st.archivedCount} synced"
   rows := rows.push {
     widgetId := idBtnArchiveB2
     id := "footer:b2"
     kind := .footer
     title := b2Title
-    icon := "cloud"
+    icon := if st.b2SyncBusy then "sync" else if unarchCount > 0 then "upload" else "cloud"
+    isRunning := st.b2SyncBusy
     shortcut := "A"
   }
   return rows
@@ -347,10 +381,11 @@ private def buildFujiStageTopbar (theme : LeanUI.Theme) (st : FujiState)
       s!"{st.camera.speedMbpsX10 / 10}.{st.camera.speedMbpsX10 % 10} MB/s · {st.camera.phase}"
     else st.camera.phase
 
+  let unarchCount := (st.importedTiles.filter (fun t => !t.archivedB2)).length
   let filterTabs : List SegmentedTab := [
     { widgetId := idFilterAll, id := "all", label := "All", count := some (match st.tab with | .camera => st.cameraTiles.length | .imported => st.importedTiles.length) },
     { widgetId := idFilterRaw, id := "raw", label := "RAW", icon := "film" },
-    { widgetId := idFilterUnarch, id := "unarch", label := "Unarchived" }
+    { widgetId := idFilterUnarch, id := "unarch", label := "Unarchived", count := if unarchCount > 0 then some unarchCount else none }
   ]
   let activeFltId := match st.filter with | .all => "all" | .rawOnly => "raw" | .unarchivedB2 => "unarch"
   let centerNodes : List WidgetNode :=
@@ -401,8 +436,18 @@ private def buildFujiStageTopbar (theme : LeanUI.Theme) (st : FujiState)
         variant := .primary
         hovered := hovered == some idBtnImport }
 
+  let syncPill : List WidgetNode :=
+    if stageW >= 780 then
+      let (lbl, ic, var) :=
+        if st.b2SyncBusy then ("Syncing…", "sync", PillVariant.quiet)
+        else if unarchCount > 0 then (s!"Sync {unarchCount}", "upload", PillVariant.primary)
+        else if !st.b2Remote.isEmpty then ("B2 ✓", "cloud", PillVariant.quiet)
+        else ("Sync Folio", "cloud", PillVariant.quiet)
+      [buildActionPill theme { widgetId := idBtnArchiveB2, label := lbl, icon := ic, variant := var, hovered := hovered == some idBtnArchiveB2 }]
+    else []
+
   let trailNodes : List WidgetNode :=
-    linkBadge ++
+    linkBadge ++ syncPill ++
     [ primaryCta
     , buildActionPill theme { widgetId := idBtnRefresh, icon := "refresh", variant := .quiet, hovered := hovered == some idBtnRefresh }
     , buildActionPill theme { widgetId := idBtnTheme, icon := if st.theme.isDark then "sun" else "moon", variant := .quiet, hovered := hovered == some idBtnTheme }
@@ -456,6 +501,9 @@ def buildFrame (rt : Runtime.RuntimeState FujiState) (fonts : ExtraFonts)
       | some t => s!"{t.stem}  ·  {if t.hasRaw && t.hasJpeg then "JPEG + RAF" else if t.hasRaw then "RAF" else "JPEG"}"
       | none => "Photo Viewer"
     b ← drawText b headFont 16 20 28 0xF4F4F5FF vTitle
+    if curTile.any (·.rawOffloaded) then
+      b ← drawButton b rt.primaryFont idViewerFetchRaf (stageW - 538) 8 92 28 "↓ Fetch RAF"
+            (hov == some idViewerFetchRaf) 0x1E2630FF 0x2A3644FF 0x4A7AA8FF 0xE6F2FFFF 11 6
     b ← drawButton b rt.primaryFont idViewerOpenFolder (stageW - 438) 8 84 28 "Folder (O)"
           (hov == some idViewerOpenFolder) 0x1E1E20FF 0x2C2C2EFF 0x333336FF 0xF4F4F5FF 11 6
     b ← drawButton b rt.primaryFont idViewerLike (stageW - 346) 8 88 28
@@ -670,13 +718,17 @@ def buildFrame (rt : Runtime.RuntimeState FujiState) (fonts : ExtraFonts)
               b := pushQuadSub b hxSub (tySub + sub 8) (sub 20) (sub 20) 0x101013C4 10 1 0xFFFFFF24
               b := drawKitIconInBoxSub b "heart" hxSub (tySub + sub 8) (sub 20) (sub 20) 12 0xEF7F8BFF 18
             if !badge.isEmpty then
-              let bxSub := txSub + twSub - sub 42
-              b := pushQuadSub b bxSub (tySub + sub 8) (sub 34) (sub 18) 0x0B0B0CD0 5
-              b ← drawCenteredTextSub b rt.monoFont 9 bxSub (tySub + sub 8) (sub 34) (sub 18) pal.accent badge
-            if t.archivedB2 then
-              let gxSub := if !badge.isEmpty then txSub + twSub - sub 56 else txSub + twSub - sub 18
+              let badgeW := if badge.length > 3 then 42 else 34
+              let bxSub := txSub + twSub - sub (badgeW + 8)
+              b := pushQuadSub b bxSub (tySub + sub 8) (sub badgeW) (sub 18) 0x0B0B0CD0 5
+              b ← drawCenteredTextSub b rt.monoFont 9 bxSub (tySub + sub 8) (sub badgeW) (sub 18)
+                    (if t.rawOffloaded then 0x7AB8FFFF else pal.accent) badge
+            if st.tab == .imported then
+              let badgeW := if badge.isEmpty then 0 else if badge.length > 3 then 46 else 38
+              let gxSub := txSub + twSub - sub (badgeW + 18)
+              let dotCol : Color := if t.archivedB2 then pal.good else 0xE5A93CFF
               b := pushQuadSub b gxSub (tySub + sub 12) (sub 10) (sub 10) 0x0B0B0CCC 5
-              b := pushQuadSub b (gxSub + sub 2) (tySub + sub 14) (sub 6) (sub 6) pal.good 3
+              b := pushQuadSub b (gxSub + sub 2) (tySub + sub 14) (sub 6) (sub 6) dotCol 3
             let maxCapChars : Nat := max 8 ((tw.toNat - 16) / 7)
             let rawCap := if t.recipeFilm.isEmpty then t.stem else s!"{t.stem} · {t.recipeFilm}"
             b ← drawTextSub b rt.monoFont 10 (txSub + sub 10) (tySub + thSub - sub 9) 0xF4F4F5FF (truncateStr rawCap maxCapChars)

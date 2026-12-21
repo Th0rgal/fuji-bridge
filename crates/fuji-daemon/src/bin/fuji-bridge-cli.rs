@@ -11,7 +11,7 @@ use fuji_core::{
     group_card_photos,
 };
 use fuji_daemon::Config;
-use fuji_daemon::b2::{B2Archiver, PhotoIndex};
+use fuji_daemon::b2::{B2Archiver, FolioHandoff, PhotoIndex};
 use fuji_daemon::ble_linux::{LinuxBluezGatt, scan_ble_cameras};
 use fuji_daemon::server::{FujiDaemon, RpcRequest};
 use fuji_daemon::usb_linux::{LinuxUsbCamera, list_usb_cameras};
@@ -147,6 +147,23 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Safely free local .RAF files verified in Backblaze B2 (matching SHA-256), keeping JPEGs & thumbnails.
+    OffloadRafs {
+        #[arg(long)]
+        remote: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        only: Option<String>,
+    },
+    /// Re-fetch an offloaded .RAF file from Backblaze B2 back into ~/Pictures/fuji.
+    FetchRaf {
+        filename: String,
+        #[arg(long)]
+        remote: Option<String>,
+    },
+    /// Trigger local Folio Photos import_dir + sync_now for ~/Pictures/fuji.
+    SyncFolio,
     /// Replay XApp vs Fuji Bridge fault-injection comparison against VirtualBody.
     Compare,
 }
@@ -284,11 +301,21 @@ async fn handle_ui(action: UiCmd, cfg: &Config) -> Result<(), Box<dyn std::error
                 "META\tarchived_b2\t{}",
                 v.get("archived_b2").and_then(|x| x.as_u64()).unwrap_or(0)
             );
+            println!(
+                "META\toffloaded_rafs\t{}",
+                v.get("offloaded_rafs").and_then(|x| x.as_u64()).unwrap_or(0)
+            );
+            println!(
+                "META\toffloadable_raf_bytes\t{}",
+                v.get("offloadable_raf_bytes").and_then(|x| x.as_u64()).unwrap_or(0)
+            );
             if let Some(items) = v.get("items").and_then(|x| x.as_array()) {
                 for (idx, it) in items.iter().enumerate() {
                     let stem = it.get("stem").and_then(|x| x.as_str()).unwrap_or("");
                     let has_jpg = it.get("has_jpeg").and_then(|x| x.as_bool()).unwrap_or(false);
                     let has_raw = it.get("has_raw").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let raw_offloaded = it.get("raw_offloaded").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let raw_b2_name = it.get("raw_b2_name").and_then(|x| x.as_str()).unwrap_or("");
                     let arch = it.get("archived_b2").and_then(|x| x.as_bool()).unwrap_or(false);
                     let film = it.get("recipe_film").and_then(|x| x.as_str()).unwrap_or("");
                     let sz = it.get("size_bytes").and_then(|x| x.as_u64()).unwrap_or(0);
@@ -308,7 +335,7 @@ async fn handle_ui(action: UiCmd, cfg: &Config) -> Result<(), Box<dyn std::error
                     let w = if tw > 0 { tw } else { 6000 };
                     let h = if th > 0 { th } else { 4000 };
                     println!(
-                        "TILE\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t\t{}\t{}\t{}\t{}\t{}\t0",
+                        "TILE\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t\t{}\t{}\t{}\t{}\t{}\t0\t{}\t{}",
                         idx + 1,
                         sanitize(stem),
                         w,
@@ -322,7 +349,9 @@ async fn handle_ui(action: UiCmd, cfg: &Config) -> Result<(), Box<dyn std::error
                         sanitize(rpath),
                         sanitize(tpath),
                         tw,
-                        th
+                        th,
+                        if raw_offloaded { 1 } else { 0 },
+                        sanitize(raw_b2_name)
                     );
                 }
             }
@@ -664,17 +693,69 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 remote.as_deref().or(cfg.b2_remote.as_deref()),
                 dry_run,
             )?;
+            let folio_note = if !dry_run {
+                let fs = FolioHandoff::sync_dir(&cfg.photos_dir);
+                if fs.ok { " · Folio synced" } else { "" }
+            } else {
+                ""
+            };
             println!(
-                "B2 archive {} ({}): scanned={} already={} uploaded={} ({})",
+                "B2 archive {} ({}): scanned={} already={} uploaded={} ({}){}",
                 summary.remote,
                 if summary.dry_run { "dry-run" } else { "live" },
                 summary.scanned,
                 summary.already_archived,
                 summary.uploaded,
-                ByteFormat::string(summary.uploaded_bytes as usize)
+                ByteFormat::string(summary.uploaded_bytes as usize),
+                folio_note
             );
             if let Some(m) = summary.manifest_name {
                 println!("Manifest: {m}");
+            }
+        }
+        Cmd::OffloadRafs { remote, dry_run, only } => {
+            let stems: Option<Vec<String>> = only.map(|s| {
+                s.split(',')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect()
+            });
+            let summary = B2Archiver::offload_verified_rafs(
+                &cfg.photos_dir,
+                &cfg.cache_dir,
+                remote.as_deref().or(cfg.b2_remote.as_deref()),
+                dry_run,
+                stems.as_deref(),
+            )?;
+            println!(
+                "RAF offload ({}): checked={} freed={} skipped={} ({} reclaimed)",
+                if summary.dry_run { "dry-run" } else { "live" },
+                summary.checked,
+                summary.verified_and_freed,
+                summary.skipped_unverified,
+                ByteFormat::string(summary.freed_bytes as usize)
+            );
+        }
+        Cmd::FetchRaf { filename, remote } => {
+            let summary = B2Archiver::fetch_offloaded_raf(
+                &cfg.photos_dir,
+                &cfg.cache_dir,
+                remote.as_deref().or(cfg.b2_remote.as_deref()),
+                &filename,
+            )?;
+            println!(
+                "Downloaded {} ({}) from {} (sha256_verified={})",
+                summary.filename,
+                ByteFormat::string(summary.bytes as usize),
+                summary.remote,
+                summary.sha256_verified
+            );
+        }
+        Cmd::SyncFolio => {
+            let summary = FolioHandoff::sync_dir(&cfg.photos_dir);
+            println!("{}", summary.message);
+            if !summary.ok {
+                std::process::exit(1);
             }
         }
         Cmd::Backup { out } => {

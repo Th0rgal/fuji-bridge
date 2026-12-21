@@ -138,6 +138,13 @@ theorem firstVisibleTileIdx_le_size (tiles : Array PlacedTile) (minBottomY : Int
     firstVisibleTileIdx tiles minBottomY ≤ tiles.size :=
   firstVisibleTileIdxAux_le_hi tiles minBottomY 0 tiles.size (Nat.zero_le _)
 
+/-- Toggling Auto-Sync twice restores the exact state. -/
+theorem toggleAutoSync_involution (s : FujiState) :
+    reduce (reduce s .toggleAutoSync) .toggleAutoSync = s := by
+  cases s with
+  | mk _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ =>
+    simp [reduce]
+
 /-- Negative mutant witness: an unclamped zoom `h + 1000` violates `<= maxRowHeightPx`. -/
 theorem mutant_unclamped_zoom_violates_bound :
     ∃ h : Nat, h + 1000 > maxRowHeightPx := ⟨0, by decide⟩

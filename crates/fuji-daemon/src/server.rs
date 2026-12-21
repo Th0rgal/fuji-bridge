@@ -14,7 +14,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, Notify};
 
-use crate::b2::{B2Archiver, PhotoIndex};
+use crate::b2::{B2Archiver, FolioHandoff, PhotoIndex};
 use crate::ble_linux::{BleCameraInfo, LinuxBluezGatt, scan_ble_cameras};
 use crate::config::Config;
 use crate::thumbs::{DecodedImage, ThumbStore};
@@ -145,6 +145,9 @@ impl FujiDaemon {
             "import" => self.rpc_transfer(req.params, false).await,
             "delete" => self.rpc_delete(req.params).await,
             "archive_b2" => self.rpc_archive_b2(req.params),
+            "sync_folio" => self.rpc_sync_folio(),
+            "offload_rafs" => self.rpc_offload_rafs(req.params),
+            "fetch_raf" => self.rpc_fetch_raf(req.params),
             "decode_thumb" => self.rpc_decode_thumb(req.params),
             "inspect" => self.rpc_inspect(req.params),
             "diagnostics" => self.rpc_diagnostics().await,
@@ -215,6 +218,13 @@ impl FujiDaemon {
 
         let by_name: HashMap<&str, &crate::b2::IndexedPhoto> =
             indexed.iter().map(|i| (i.name.as_str(), i)).collect();
+        let offloaded_rafs = index.list_offloaded_rafs().unwrap_or_default();
+        let mut offloaded_by_stem: HashMap<String, &crate::b2::IndexedPhoto> = HashMap::new();
+        for raf in &offloaded_rafs {
+            if let Some(stem) = Path::new(&raf.name).file_stem().and_then(|s| s.to_str()) {
+                offloaded_by_stem.insert(stem.to_ascii_uppercase(), raf);
+            }
+        }
 
         // Parallel thumbnail decoding on multi-core CPU (cached on disk -> instant on repeat).
         let mut thumbs: HashMap<String, DecodedImage> = HashMap::new();
@@ -279,10 +289,17 @@ impl FujiDaemon {
                         .and_then(|n| by_name.get(n))
                         .map(|m| m.size)
                         .unwrap_or(0);
+                let offloaded_raf = if !p.has_raw() {
+                    offloaded_by_stem.get(&p.stem.to_ascii_uppercase()).copied()
+                } else {
+                    None
+                };
                 serde_json::json!({
                     "stem": p.stem,
                     "has_jpeg": p.has_jpeg(),
                     "has_raw": p.has_raw(),
+                    "raw_offloaded": offloaded_raf.is_some(),
+                    "raw_b2_name": offloaded_raf.map(|r| r.name.clone()),
                     "jpeg_name": p.jpeg_name,
                     "raw_name": p.raw_name,
                     "jpeg_path": p.jpeg_path,
@@ -296,11 +313,28 @@ impl FujiDaemon {
             .collect();
 
         let archived_count = indexed.iter().filter(|i| i.archived_b2).count();
+        let offloadable_raf_bytes: u64 = pairs
+            .iter()
+            .filter_map(|p| {
+                if !p.has_jpeg() || !p.has_raw() {
+                    return None;
+                }
+                let rname = p.raw_name.as_deref()?;
+                let rmeta = by_name.get(rname)?;
+                if rmeta.archived_b2 {
+                    Some(rmeta.size)
+                } else {
+                    None
+                }
+            })
+            .sum();
         serde_json::to_value(serde_json::json!({
             "photos_dir": self.config.photos_dir,
             "total_files": indexed.len(),
             "total_pairs": total_pairs,
             "archived_b2": archived_count,
+            "offloaded_rafs": offloaded_rafs.len(),
+            "offloadable_raf_bytes": offloadable_raf_bytes,
             "pairs": pairs,
             "items": enriched_pairs,
             "files": indexed,
@@ -881,6 +915,61 @@ impl FujiDaemon {
             &self.config.cache_dir,
             remote,
             dry_run,
+        )
+        .map_err(|e| e.to_string())?;
+        if !dry_run {
+            let _ = FolioHandoff::sync_dir(&self.config.photos_dir);
+        }
+        serde_json::to_value(summary).map_err(|e| e.to_string())
+    }
+
+    fn rpc_sync_folio(&self) -> Result<serde_json::Value, String> {
+        let summary = FolioHandoff::sync_dir(&self.config.photos_dir);
+        serde_json::to_value(summary).map_err(|e| e.to_string())
+    }
+
+    fn rpc_offload_rafs(&self, params: serde_json::Value) -> Result<serde_json::Value, String> {
+        let dry_run = params
+            .get("dry_run")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let remote = params
+            .get("remote")
+            .and_then(|v| v.as_str())
+            .or(self.config.b2_remote.as_deref());
+        let stems: Option<Vec<String>> = params
+            .get("stems")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+                    .collect()
+            });
+        let summary = B2Archiver::offload_verified_rafs(
+            &self.config.photos_dir,
+            &self.config.cache_dir,
+            remote,
+            dry_run,
+            stems.as_deref(),
+        )
+        .map_err(|e| e.to_string())?;
+        serde_json::to_value(summary).map_err(|e| e.to_string())
+    }
+
+    fn rpc_fetch_raf(&self, params: serde_json::Value) -> Result<serde_json::Value, String> {
+        let filename = params
+            .get("filename")
+            .and_then(|v| v.as_str())
+            .ok_or("missing filename")?;
+        let remote = params
+            .get("remote")
+            .and_then(|v| v.as_str())
+            .or(self.config.b2_remote.as_deref());
+        let summary = B2Archiver::fetch_offloaded_raf(
+            &self.config.photos_dir,
+            &self.config.cache_dir,
+            remote,
+            filename,
         )
         .map_err(|e| e.to_string())?;
         serde_json::to_value(summary).map_err(|e| e.to_string())

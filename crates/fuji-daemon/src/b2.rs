@@ -46,6 +46,33 @@ pub struct ArchiveSummary {
     pub files: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OffloadSummary {
+    pub remote: String,
+    pub dry_run: bool,
+    pub checked: usize,
+    pub verified_and_freed: usize,
+    pub skipped_unverified: usize,
+    pub freed_bytes: u64,
+    pub freed_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FetchRafSummary {
+    pub remote: String,
+    pub filename: String,
+    pub dest_path: String,
+    pub bytes: u64,
+    pub sha256_verified: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FolioSyncSummary {
+    pub invoked: bool,
+    pub ok: bool,
+    pub message: String,
+}
+
 /// Local SQLite index for SHA-256 digests, parsed Fujifilm recipes, and Backblaze B2 archive status.
 pub struct PhotoIndex {
     conn: Connection,
@@ -65,11 +92,17 @@ impl PhotoIndex {
                sha256 TEXT NOT NULL,
                archived_b2 INTEGER NOT NULL DEFAULT 0,
                archived_remote TEXT,
+               offloaded_local INTEGER NOT NULL DEFAULT 0,
                recipe_film TEXT,
                recipe_signature TEXT,
                recipe_json TEXT
              );",
         )?;
+        // Backwards-compatible migration for existing index.db files.
+        let _ = conn.execute(
+            "ALTER TABLE photos ADD COLUMN offloaded_local INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         Ok(Self { conn })
     }
 
@@ -112,6 +145,10 @@ impl PhotoIndex {
             && sz == size
             && mt == mtime
         {
+            let _ = self.conn.execute(
+                "UPDATE photos SET offloaded_local = 0 WHERE name = ?1 AND offloaded_local != 0",
+                params![name],
+            );
             return Ok(IndexedPhoto {
                 name,
                 path: path.to_path_buf(),
@@ -132,13 +169,14 @@ impl PhotoIndex {
             .and_then(|r| serde_json::to_string(r).ok());
 
         self.conn.execute(
-            "INSERT INTO photos (name, size, mtime_secs, sha256, archived_b2, recipe_film, recipe_signature, recipe_json)
-             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7)
+            "INSERT INTO photos (name, size, mtime_secs, sha256, archived_b2, offloaded_local, recipe_film, recipe_signature, recipe_json)
+             VALUES (?1, ?2, ?3, ?4, 0, 0, ?5, ?6, ?7)
              ON CONFLICT(name) DO UPDATE SET
                size = excluded.size,
                mtime_secs = excluded.mtime_secs,
                sha256 = excluded.sha256,
                archived_b2 = CASE WHEN photos.sha256 = excluded.sha256 THEN photos.archived_b2 ELSE 0 END,
+               offloaded_local = 0,
                recipe_film = excluded.recipe_film,
                recipe_signature = excluded.recipe_signature,
                recipe_json = excluded.recipe_json",
@@ -170,6 +208,87 @@ impl PhotoIndex {
             params![name, remote],
         )?;
         Ok(())
+    }
+
+    pub fn mark_offloaded(&self, name: &str, remote: &str) -> Result<(), ArchiveError> {
+        self.conn.execute(
+            "UPDATE photos SET archived_b2 = 1, archived_remote = ?2, offloaded_local = 1 WHERE name = ?1",
+            params![name, remote],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_offloaded(&self, name: &str) -> Result<(), ArchiveError> {
+        self.conn.execute(
+            "UPDATE photos SET offloaded_local = 0 WHERE name = ?1",
+            params![name],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_by_name(&self, name: &str) -> Result<Option<(IndexedPhoto, bool, Option<String>)>, ArchiveError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT name, size, sha256, archived_b2, offloaded_local, archived_remote, recipe_film, recipe_signature
+                 FROM photos WHERE name = ?1",
+                params![name],
+                |r| {
+                    let n: String = r.get(0)?;
+                    let sz = r.get::<_, i64>(1)? as u64;
+                    let sha: String = r.get(2)?;
+                    let arch = r.get::<_, i64>(3)? != 0;
+                    let off = r.get::<_, i64>(4)? != 0;
+                    let rem: Option<String> = r.get(5)?;
+                    let film: Option<String> = r.get(6)?;
+                    let sig: Option<String> = r.get(7)?;
+                    Ok((
+                        IndexedPhoto {
+                            name: n.clone(),
+                            path: PathBuf::from(n),
+                            size: sz,
+                            sha256: sha,
+                            archived_b2: arch,
+                            recipe_film: film,
+                            recipe_signature: sig,
+                        },
+                        off,
+                        rem,
+                    ))
+                },
+            )
+            .ok();
+        Ok(row)
+    }
+
+    /// Return all `.RAF` entries that have been safely verified in B2 and freed locally.
+    pub fn list_offloaded_rafs(&self) -> Result<Vec<IndexedPhoto>, ArchiveError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT name, size, sha256, archived_b2, recipe_film, recipe_signature
+             FROM photos
+             WHERE offloaded_local = 1 AND archived_b2 = 1
+             ORDER BY name DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let name: String = r.get(0)?;
+            Ok(IndexedPhoto {
+                name: name.clone(),
+                path: PathBuf::from(name),
+                size: r.get::<_, i64>(1)? as u64,
+                sha256: r.get(2)?,
+                archived_b2: r.get::<_, i64>(3)? != 0,
+                recipe_film: r.get(4)?,
+                recipe_signature: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let item = row?;
+            if FrameKind::from_filename(&item.name) == FrameKind::Raf {
+                out.push(item);
+            }
+        }
+        Ok(out)
     }
 
     pub fn scan_directory(&self, dir: &Path) -> Result<Vec<IndexedPhoto>, ArchiveError> {
@@ -355,6 +474,312 @@ impl B2Archiver {
             .filter(|e| !e.is_dir && e.size >= 0)
             .map(|e| (e.name, e.size as u64))
             .collect())
+    }
+
+    /// Verify that `filename` exists in `remote` with a matching SHA-256 checksum (via `rclone hashsum sha256`,
+    /// falling back to `_manifests/*-SHA256SUMS.txt` + remote size match when the backend omits sha256).
+    pub fn verify_remote_sha256(
+        remote: &str,
+        filename: &str,
+        expected_sha256: &str,
+        expected_size: u64,
+    ) -> Result<bool, ArchiveError> {
+        let remote = remote.trim_end_matches('/');
+        let target = format!("{remote}/{filename}");
+        // 1. Direct rclone sha256 hashsum check (supported by Backblaze B2 when uploaded with sha256 or rclone)
+        if let Ok(out) = Command::new("rclone")
+            .args(["hashsum", "sha256", "--no-traverse", &target])
+            .output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                if let Some(hash) = line.split_whitespace().next()
+                    && hash.len() == 64
+                {
+                    return Ok(hash.eq_ignore_ascii_case(expected_sha256));
+                }
+            }
+        }
+        // 2. Fallback: verify exact remote size via lsjson AND confirm SHA-256 appears in a dated B2 manifest
+        let sizes = Self::list_remote_sizes(remote)?;
+        if sizes.get(filename).copied() != Some(expected_size) {
+            return Ok(false);
+        }
+        let manifests_remote = format!("{remote}/_manifests");
+        let list_out = Command::new("rclone")
+            .args(["lsf", "--files-only", &manifests_remote])
+            .output()
+            .map_err(|e| ArchiveError::Rclone(e.to_string()))?;
+        if !list_out.status.success() {
+            return Ok(false);
+        }
+        let mut manifests: Vec<String> = String::from_utf8_lossy(&list_out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|s| s.ends_with("-SHA256SUMS.txt"))
+            .map(ToOwned::to_owned)
+            .collect();
+        manifests.sort();
+        manifests.reverse();
+        let needle = format!("{}  {}", expected_sha256.to_ascii_lowercase(), filename);
+        for mf in manifests.into_iter().take(5) {
+            if let Ok(cat) = Command::new("rclone")
+                .args(["cat", &format!("{manifests_remote}/{mf}")])
+                .output()
+                && cat.status.success()
+                && String::from_utf8_lossy(&cat.stdout)
+                    .lines()
+                    .any(|l| l.trim().eq_ignore_ascii_case(&needle))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Safely free local `.RAF` files that are verified in Backblaze B2 with a matching SHA-256.
+    /// Never removes `.JPG` files or any `.RAF` whose B2 checksum verification fails.
+    pub fn offload_verified_rafs(
+        photos_dir: &Path,
+        cache_dir: &Path,
+        remote: Option<&str>,
+        dry_run: bool,
+        only_stems: Option<&[String]>,
+    ) -> Result<OffloadSummary, ArchiveError> {
+        let remote_str = remote
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or(ArchiveError::NotConfigured)?
+            .trim_end_matches('/')
+            .to_string();
+        Self::offload_verified_rafs_with(
+            photos_dir,
+            cache_dir,
+            &remote_str,
+            dry_run,
+            only_stems,
+            |fname, sha, sz| Self::verify_remote_sha256(&remote_str, fname, sha, sz),
+        )
+    }
+
+    /// Testable core for `offload_verified_rafs` taking an injected remote SHA-256 verifier.
+    pub fn offload_verified_rafs_with<F>(
+        photos_dir: &Path,
+        cache_dir: &Path,
+        remote: &str,
+        dry_run: bool,
+        only_stems: Option<&[String]>,
+        mut verifier: F,
+    ) -> Result<OffloadSummary, ArchiveError>
+    where
+        F: FnMut(&str, &str, u64) -> Result<bool, ArchiveError>,
+    {
+        let remote = remote.trim_end_matches('/');
+        let index = PhotoIndex::open(cache_dir)?;
+        let indexed = index.scan_directory(photos_dir)?;
+
+        // Collect uppercase stems that have a local JPEG so we keep local JPEG + thumbnails intact.
+        let mut jpeg_stems = std::collections::HashSet::new();
+        for p in &indexed {
+            if FrameKind::from_filename(&p.name) == FrameKind::Jpeg
+                && let Some(stem) = Path::new(&p.name).file_stem().and_then(|s| s.to_str())
+            {
+                jpeg_stems.insert(stem.to_ascii_uppercase());
+            }
+        }
+
+        let filter_set: Option<std::collections::HashSet<String>> = only_stems.map(|stems| {
+            stems
+                .iter()
+                .map(|s| s.trim().to_ascii_uppercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        });
+
+        let mut checked = 0usize;
+        let mut verified_and_freed = 0usize;
+        let mut skipped_unverified = 0usize;
+        let mut freed_bytes = 0u64;
+        let mut freed_files = Vec::new();
+
+        for photo in &indexed {
+            if FrameKind::from_filename(&photo.name) != FrameKind::Raf {
+                continue;
+            }
+            let stem_upper = Path::new(&photo.name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            if let Some(ref wanted) = filter_set
+                && !wanted.contains(&stem_upper)
+            {
+                continue;
+            }
+            checked += 1;
+            // Safety rule 1: must be marked archived in B2 AND have a local JPEG sibling intact.
+            if !photo.archived_b2 || !jpeg_stems.contains(&stem_upper) {
+                skipped_unverified += 1;
+                continue;
+            }
+            // Safety rule 2: re-hash local file & verify matching SHA-256 on B2 before touching disk.
+            let local_sha = sha256_file(&photo.path)?;
+            if !local_sha.eq_ignore_ascii_case(&photo.sha256) {
+                skipped_unverified += 1;
+                continue;
+            }
+            let verified = verifier(&photo.name, &local_sha, photo.size).unwrap_or(false);
+            if !verified {
+                skipped_unverified += 1;
+                continue;
+            }
+            if !dry_run {
+                fs::remove_file(&photo.path)?;
+                index.mark_offloaded(&photo.name, remote)?;
+            }
+            verified_and_freed += 1;
+            freed_bytes += photo.size;
+            freed_files.push(photo.name.clone());
+        }
+
+        Ok(OffloadSummary {
+            remote: remote.to_string(),
+            dry_run,
+            checked,
+            verified_and_freed,
+            skipped_unverified,
+            freed_bytes,
+            freed_files,
+        })
+    }
+
+    /// Re-fetch an offloaded `.RAF` file from Backblaze B2 back into `photos_dir`, verifying SHA-256.
+    pub fn fetch_offloaded_raf(
+        photos_dir: &Path,
+        cache_dir: &Path,
+        remote: Option<&str>,
+        filename: &str,
+    ) -> Result<FetchRafSummary, ArchiveError> {
+        let index = PhotoIndex::open(cache_dir)?;
+        let saved_remote = index
+            .get_by_name(filename)?
+            .and_then(|(_, _, rem)| rem);
+        let remote_str = remote
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or(saved_remote)
+            .ok_or(ArchiveError::NotConfigured)?;
+        let remote_clean = remote_str.trim_end_matches('/').to_string();
+        Self::fetch_offloaded_raf_with(
+            photos_dir,
+            cache_dir,
+            &remote_clean,
+            filename,
+            |fname, part_path| {
+                let src = format!("{remote_clean}/{fname}");
+                let out = Command::new("rclone")
+                    .args(["copyto", "--no-traverse", &src])
+                    .arg(part_path)
+                    .output()
+                    .map_err(|e| ArchiveError::Rclone(e.to_string()))?;
+                if !out.status.success() {
+                    return Err(ArchiveError::Rclone(
+                        String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                    ));
+                }
+                Ok(())
+            },
+        )
+    }
+
+    /// Testable core for `fetch_offloaded_raf` taking an injected downloader closure.
+    pub fn fetch_offloaded_raf_with<F>(
+        photos_dir: &Path,
+        cache_dir: &Path,
+        remote: &str,
+        filename: &str,
+        mut downloader: F,
+    ) -> Result<FetchRafSummary, ArchiveError>
+    where
+        F: FnMut(&str, &Path) -> Result<(), ArchiveError>,
+    {
+        let clean_name = Path::new(filename)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| ArchiveError::Rclone("invalid RAF filename".into()))?;
+        fs::create_dir_all(photos_dir)?;
+        let index = PhotoIndex::open(cache_dir)?;
+        let expected_sha = index.get_by_name(clean_name)?.map(|(p, _, _)| p.sha256);
+
+        let dest = photos_dir.join(clean_name);
+        let part = photos_dir.join(format!(".{clean_name}.b2part"));
+        let _ = fs::remove_file(&part);
+        downloader(clean_name, &part)?;
+
+        let actual_sha = sha256_file(&part)?;
+        let sha_verified = match expected_sha {
+            Some(ref exp) => {
+                if !actual_sha.eq_ignore_ascii_case(exp) {
+                    let _ = fs::remove_file(&part);
+                    return Err(ArchiveError::Rclone(format!(
+                        "SHA-256 mismatch on downloaded {clean_name} (expected {exp}, got {actual_sha})"
+                    )));
+                }
+                true
+            }
+            None => false,
+        };
+        let bytes = fs::metadata(&part)?.len();
+        fs::rename(&part, &dest)?;
+        let _ = index.index_file(&dest)?;
+        index.mark_archived(clean_name, remote.trim_end_matches('/'))?;
+        index.clear_offloaded(clean_name)?;
+
+        Ok(FetchRafSummary {
+            remote: remote.trim_end_matches('/').to_string(),
+            filename: clean_name.to_string(),
+            dest_path: dest.display().to_string(),
+            bytes,
+            sha256_verified: sha_verified,
+        })
+    }
+}
+
+/// Best-effort handoff to local `folio-photosd` via `folio-photos-cli` so imported Fuji shots
+/// appear in Folio Photos Desktop & Android within seconds.
+pub struct FolioHandoff;
+
+impl FolioHandoff {
+    pub fn sync_dir(photos_dir: &Path) -> FolioSyncSummary {
+        let dir_str = photos_dir.display().to_string();
+        let params = serde_json::json!({ "path": dir_str, "source": "fuji" }).to_string();
+        match Command::new("folio-photos-cli")
+            .args(["import_dir", &params])
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                let _ = Command::new("folio-photos-cli")
+                    .args(["sync_now", "{}"])
+                    .output();
+                FolioSyncSummary {
+                    invoked: true,
+                    ok: true,
+                    message: format!("Synced {} to Folio Photos", dir_str),
+                }
+            }
+            Ok(out) => FolioSyncSummary {
+                invoked: true,
+                ok: false,
+                message: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            },
+            Err(e) => FolioSyncSummary {
+                invoked: false,
+                ok: false,
+                message: format!("folio-photos-cli unavailable: {e}"),
+            },
+        }
     }
 }
 
