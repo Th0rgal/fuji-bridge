@@ -32,6 +32,7 @@ open LeanUI.Kit.ContextMenu
 open LeanUI.Kit.CommandPalette
 open LeanUI.Kit.Media
 open LeanUI.Kit.AppShell
+open LeanUI.Kit.ShellController
 
 private def demoTiles : List PhotoTile :=
   [ { id := 101, stem := "DSCF4418", widthPx := 6000, heightPx := 4000, hasJpeg := true, hasRaw := true, archivedB2 := true, recipeFilm := "Classic Chrome", handle := 1001, liked := true }
@@ -580,8 +581,20 @@ private def getOrComputeSidebarRows (cacheRef : IO.Ref SidebarCacheEntry) (st : 
   }
   return rows
 
+instance : Inhabited ShellControllerState := ⟨{}⟩
+
+/-- Copy live overlay flags onto the shell router, keeping the monotonic clock and a pending swallowed release. -/
+private def projectFujiShell (base : ShellControllerState) (st : FujiState) : ShellControllerState :=
+  { base with
+    darkTheme := st.theme.isDark
+    modalOpen := st.viewerTileId.isSome
+    paletteOpen := st.kitPalette.isOpen || st.paletteOpen
+    contextMenuOpen := st.kitContextMenu.isSome
+    activeDividerDrag := st.shellLayout.resizingDivider }
+
 private structure LiveModel where
   ui : FujiState
+  shellCtrl : ShellControllerState := {}
   pendingCmds : List BgCommand := []
   lastPointerX : Int := 0
   lastPointerY : Int := 0
@@ -870,28 +883,78 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
   | .pointerButton x y btn down =>
     let lx : Int := x / (subPerPx : Int)
     let ly : Int := y / (subPerPx : Int)
-    if let some cm := st.kitContextMenu then
-      if btn == 0x110 && down then
-        let (nextMenu?, activated?) := ContextMenu.onPointerClick cm vw vh lx ly
-        match activated? with
-        | some it => executeContextAction { st with kitContextMenu := nextMenu? } it
-        | none => onlyUi { st with kitContextMenu := nextMenu? }
-      else (m, none)
-    else if btn == 0x110 && st.viewerTileId.isNone && !st.kitPalette.isOpen then
-      let sh := { st.shellLayout with sidebarVisible := st.sidebarOpen }
-      let (sh', consumed) := if st.sidebarOpen then sh.onDividerButton lx down m.lastEventMs.toNat else (sh, false)
-      if consumed then onlyUi { st with shellLayout := sh' }
-      else if down then
+    let shell0 := projectFujiShell m.shellCtrl st
+    let menuInside : Bool :=
+      match st.kitContextMenu with
+      | none => false
+      | some cm =>
+        (ContextMenu.primaryRect cm vw vh).contains lx ly
+          || (ContextMenu.secondaryRect cm vw vh).any (·.contains lx ly)
+          || (ContextMenu.tertiaryRect cm vw vh).any (·.contains lx ly)
+    let paletteInside : Bool :=
+      match hitTest rt.hitRegions x y with
+      | some eid => eid == paletteCardHitId || (eid >= paletteRowHitBase && eid < paletteRowHitBase + 100)
+      | none => false
+    let insideTop :=
+      if shell0.paletteOpen then paletteInside
+      else if shell0.contextMenuOpen then menuInside
+      else false
+    let shLayout := { st.shellLayout with sidebarVisible := st.sidebarOpen }
+    let onDivider := st.sidebarOpen && shLayout.nearDivider lx
+    let commitShell (shell : ShellControllerState) (pair : LiveModel × Damage) : LiveModel × Damage :=
+      let (m2, d) := pair
+      ({ m2 with shellCtrl := shell }, d)
+    if btn == 0x110 && down then
+      let (shell1, tgt) := shell0.routePointerDown insideTop onDivider
+      match tgt with
+      | .swallowed =>
+        let st1 := { st with
+          kitContextMenu := if shell1.contextMenuOpen then st.kitContextMenu else none
+          paletteOpen := if shell1.paletteOpen then st.paletteOpen else false
+          kitPalette := if shell1.paletteOpen then st.kitPalette else st.kitPalette.close }
+        commitShell shell1 (onlyUi st1)
+      | .overlay =>
+        if shell0.paletteOpen then
+          commitShell shell1 (m, none)
+        else if let some cm := st.kitContextMenu then
+          let (nextMenu?, activated?) := ContextMenu.onPointerClick cm vw vh lx ly
+          match activated? with
+          | some it =>
+            let (m2, d) := executeContextAction { st with kitContextMenu := nextMenu? } it
+            commitShell { shell1 with contextMenuOpen := m2.ui.kitContextMenu.isSome } (m2, d)
+          | none =>
+            commitShell { shell1 with contextMenuOpen := nextMenu?.isSome }
+              (onlyUi { st with kitContextMenu := nextMenu? })
+        else
+          commitShell shell1 (m, none)
+      | .divider =>
+        let (sh', consumed) := shLayout.onDividerButton lx true m.lastEventMs.toNat
+        commitShell { shell1 with activeDividerDrag := sh'.resizingDivider }
+          (if consumed then onlyUi { st with shellLayout := sh' } else (m, none))
+      | .content =>
         let (g1, gBraked) := st.gridScroll.onPointerButtonDown true
         let (s1, sBraked) := st.sidebarScroll.onPointerButtonDown true
-        if gBraked || sBraked then ({ m with ui := { st with gridScroll := g1, sidebarScroll := s1 } }, none)
-        else (m, none)
-      else
+        commitShell shell1
+          (if gBraked || sBraked then
+            ({ m with ui := { st with gridScroll := g1, sidebarScroll := s1 } }, none)
+           else (m, none))
+    else if btn == 0x110 && !down then
+      let (shell1, tgt) := shell0.routePointerUp
+      match tgt with
+      | .swallowed => commitShell shell1 (m, none)
+      | .divider =>
+        let (sh', _) := shLayout.onDividerButton lx false m.lastEventMs.toNat
+        commitShell { shell1 with activeDividerDrag := false }
+          (onlyUi { st with shellLayout := sh' })
+      | .overlay => commitShell shell1 (m, none)
+      | .content =>
         let (g1, gSw) := st.gridScroll.onPointerButtonUp true
         let (s1, sSw) := st.sidebarScroll.onPointerButtonUp true
-        if gSw || sSw then ({ m with ui := { st with gridScroll := g1, sidebarScroll := s1 } }, none)
-        else (m, none)
-    else if btn == 0x111 && down && !st.kitPalette.isOpen && st.page == .photos && st.viewerTileId.isNone then
+        commitShell shell1
+          (if gSw || sSw then
+            ({ m with ui := { st with gridScroll := g1, sidebarScroll := s1 } }, none)
+           else (m, none))
+    else if btn == 0x111 && down && !shell0.hasOverlay && st.page == .photos then
       match hitTest rt.hitRegions x y with
       | some eid =>
         if eid >= Ui.idTileBase then
@@ -899,9 +962,10 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
           if !(activeTiles st).any (·.id == tileId) then (m, none)
           else
             let s1 := reduce st (.contextSelect tileId)
-            onlyUi { s1 with kitContextMenu := some (Ui.buildFujiContextMenu s1 lx ly) }
-        else onlyUi { st with kitContextMenu := none }
-      | none => onlyUi { st with kitContextMenu := none }
+            let shell1 := { shell0 with contextMenuOpen := true, activeDividerDrag := false }
+            commitShell shell1 (onlyUi { s1 with kitContextMenu := some (Ui.buildFujiContextMenu s1 lx ly) })
+        else commitShell shell0 (onlyUi { st with kitContextMenu := none })
+      | none => commitShell shell0 (onlyUi { st with kitContextMenu := none })
     else
       (m, none)
 
@@ -909,14 +973,20 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
     let lx : Int := x / (subPerPx : Int)
     let ly : Int := y / (subPerPx : Int)
     let m := { m with lastPointerX := lx, lastPointerY := ly }
-    if let some cm := st.kitContextMenu then
-      let cm' := ContextMenu.onPointerMove cm vw vh lx ly
-      if cm' != cm then ({ m with ui := { st with kitContextMenu := some cm' } }, some vp)
-      else (m, none)
-    else if st.shellLayout.resizingDivider then
+    match (projectFujiShell m.shellCtrl st).routePointerMove with
+    | .divider =>
       let (sh', changed) := st.shellLayout.onDividerDrag lx
       ({ m with ui := { st with shellLayout := sh' } }, if changed then some vp else none)
-    else
+    | .overlay =>
+      if let some cm := st.kitContextMenu then
+        if st.kitPalette.isOpen || st.paletteOpen then (m, none)
+        else
+          let cm' := ContextMenu.onPointerMove cm vw vh lx ly
+          if cm' != cm then ({ m with ui := { st with kitContextMenu := some cm' } }, some vp)
+          else (m, none)
+      else (m, none)
+    | .swallowed => (m, none)
+    | .content =>
       let gBar' := match rt.scrollRegions.find? (·.id == Ui.idGridScroll) with
         | some r => st.gridScrollbar.onPointerMoveInBounds r.bounds x y
         | none => st.gridScrollbar.onPointerLeave
@@ -929,10 +999,12 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
         (m, none)
 
   | .pointerLeave =>
+    let shellLeave := (projectFujiShell m.shellCtrl st).onBlurOrLeave
     let gBar' := st.gridScrollbar.onPointerLeave
     let sBar' := st.sidebarScrollbar.onPointerLeave
     let changed := gBar' != st.gridScrollbar || sBar' != st.sidebarScrollbar
     ({ m with
+       shellCtrl := shellLeave
        scrollOwner := 0
        ui := { st with
          gridScroll := st.gridScroll.onScrollStop false st.nowMs
@@ -945,42 +1017,45 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
     let isFinger := rt.wayland.axisSource == 1 || rt.wayland.axisSource == 2
     let nowMs := st.nowMs
     let ctrlOrSuper := (st.modsHeld &&& 0x0A) != 0
-    if st.kitContextMenu.isSome then (m, none)
-    else if st.kitPalette.isOpen then
-      let filtered := st.kitPalette.filterItems (Ui.buildPaletteCatalog st)
-      let kp := st.kitPalette.onScroll filtered.size dy
-      if kp == st.kitPalette then (m, none)
-      else onlyUi { st with kitPalette := kp }
-        (if kp.selectedIdx == st.kitPalette.selectedIdx then none else some vp)
-    else if st.viewerTileId.isSome then (m, none)
-    else if ctrlOrSuper && st.page == .photos && dy != 0 then
-      let step : Int := if dy < 0 then 20 else -20
-      let nextH := clampRowHeight (Int.toNat (max 0 (Int.ofNat st.rowHeightPx + step)))
-      if nextH == st.rowHeightPx then (m, none)
-      else onlyUi { st with rowHeightPx := nextH }
-    else if st.sidebarOpen && x / (subPerPx : Int) < st.shellLayout.effectiveSidebarWidthPx then
-      let sbLim := (rt.scrollRegions.find? (·.id == sidebarScrollId)).map (·.limitY) |>.getD m.sidebarLimitSub
-      if sbLim == 0 then (m, none)
+    match (projectFujiShell m.shellCtrl st).routeWheel with
+    | .swallowed | .divider => (m, none)
+    | .overlay =>
+      if st.kitPalette.isOpen then
+        let filtered := st.kitPalette.filterItems (Ui.buildPaletteCatalog st)
+        let kp := st.kitPalette.onScroll filtered.size dy
+        if kp == st.kitPalette then (m, none)
+        else onlyUi { st with kitPalette := kp }
+          (if kp.selectedIdx == st.kitPalette.selectedIdx then none else some vp)
+      else (m, none)
+    | .content =>
+      if ctrlOrSuper && st.page == .photos && dy != 0 then
+        let step : Int := if dy < 0 then 20 else -20
+        let nextH := clampRowHeight (Int.toNat (max 0 (Int.ofNat st.rowHeightPx + step)))
+        if nextH == st.rowHeightPx then (m, none)
+        else onlyUi { st with rowHeightPx := nextH }
+      else if st.sidebarOpen && x / (subPerPx : Int) < st.shellLayout.effectiveSidebarWidthPx then
+        let sbLim := (rt.scrollRegions.find? (·.id == sidebarScrollId)).map (·.limitY) |>.getD m.sidebarLimitSub
+        if sbLim == 0 then (m, none)
+        else
+          let sp0 := st.sidebarScroll.withLimitSub sbLim
+          let sp1 := sp0.applyScrollDelta dy nowMs isFinger
+          let moved := sp1.offsetSub != st.sidebarScroll.offsetSub
+          let sBar := st.sidebarScrollbar.onScrollMoved moved nowMs
+          let nextSt := { st with sidebarScroll := sp1, sidebarScrollbar := sBar, nowMs := nowMs }
+          if moved || sBar != st.sidebarScrollbar then
+            ({ m with ui := nextSt, scrollOwner := 2, sidebarLimitSub := sbLim }, some vp)
+          else ({ m with ui := nextSt, scrollOwner := 2, sidebarLimitSub := sbLim }, none)
       else
-        let sp0 := st.sidebarScroll.withLimitSub sbLim
+        let limit := (rt.scrollRegions.find? (·.id == Ui.idGridScroll)).map (·.limitY) |>.getD m.gridLimitSub
+        let sp0 := st.gridScroll.withLimitSub limit
         let sp1 := sp0.applyScrollDelta dy nowMs isFinger
-        let moved := sp1.offsetSub != st.sidebarScroll.offsetSub
-        let sBar := st.sidebarScrollbar.onScrollMoved moved nowMs
-        let nextSt := { st with sidebarScroll := sp1, sidebarScrollbar := sBar, nowMs := nowMs }
-        if moved || sBar != st.sidebarScrollbar then
-          ({ m with ui := nextSt, scrollOwner := 2, sidebarLimitSub := sbLim }, some vp)
-        else ({ m with ui := nextSt, scrollOwner := 2, sidebarLimitSub := sbLim }, none)
-    else
-      let limit := (rt.scrollRegions.find? (·.id == Ui.idGridScroll)).map (·.limitY) |>.getD m.gridLimitSub
-      let sp0 := st.gridScroll.withLimitSub limit
-      let sp1 := sp0.applyScrollDelta dy nowMs isFinger
-      let nextOff := min limit sp1.offsetSub
-      let moved := nextOff != st.scrollYSub
-      let gBar := st.gridScrollbar.onScrollMoved moved nowMs
-      let nextSt := { st with scrollYSub := nextOff, gridScroll := sp1, gridScrollbar := gBar, nowMs := nowMs }
-      if moved || gBar != st.gridScrollbar then
-        ({ m with ui := nextSt, scrollOwner := 1, gridLimitSub := limit }, some vp)
-      else ({ m with ui := nextSt, scrollOwner := 1, gridLimitSub := limit }, none)
+        let nextOff := min limit sp1.offsetSub
+        let moved := nextOff != st.scrollYSub
+        let gBar := st.gridScrollbar.onScrollMoved moved nowMs
+        let nextSt := { st with scrollYSub := nextOff, gridScroll := sp1, gridScrollbar := gBar, nowMs := nowMs }
+        if moved || gBar != st.gridScrollbar then
+          ({ m with ui := nextSt, scrollOwner := 1, gridLimitSub := limit }, some vp)
+        else ({ m with ui := nextSt, scrollOwner := 1, gridLimitSub := limit }, none)
 
   | .scrollStop isFinger =>
     let nowMs := st.nowMs
@@ -1030,7 +1105,9 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       else if sym == 0xFFE3 || sym == 0xFFE4 then 0x02
       else if sym == 0xFFEB || sym == 0xFFEC then 0x08
       else 0
-    onlyUi { st with modsHeld := (mods ||| st.modsHeld) &&& (~~~symBit) } none
+    let shell0 := projectFujiShell m.shellCtrl st
+    let (shell1, _) := shell0.routeKey false (sym == 0xFF1B) (shell0.paletteOpen && !st.kitPalette.preedit.isEmpty)
+    ({ m with shellCtrl := shell1, ui := { st with modsHeld := (mods ||| st.modsHeld) &&& (~~~symBit) } }, none)
 
   | .key sym mods state =>
     let isRepeat := state == .repeated
@@ -1042,13 +1119,37 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
     let nextMods := mods ||| symBit
     let st := { st with modsHeld := nextMods }
     let hasSuperOrCtrl := (nextMods &&& 0x0A) != 0
-
-    if let some cm := st.kitContextMenu then
-      let (nextCm, chosen?) := ContextMenu.onKey cm sym
-      let s1 := { st with kitContextMenu := nextCm }
-      match chosen? with
-      | some it => executeContextAction s1 it
-      | none => onlyUi s1
+    let shell0 := projectFujiShell m.shellCtrl st
+    let (shell1, keyTgt) := shell0.routeKey true (sym == 0xFF1B)
+      (shell0.paletteOpen && !st.kitPalette.preedit.isEmpty)
+    if keyTgt == .swallowed then
+      let st1 :=
+        if shell0.paletteOpen then
+          { st with paletteOpen := false, paletteQuery := "", kitPalette := st.kitPalette.close }
+        else if shell0.contextMenuOpen then
+          { st with kitContextMenu := none }
+        else
+          { st with viewerTileId := none, viewerTexId := none, viewerTexKey := "" }
+      ({ m with shellCtrl := shell1, ui := st1 }, some vp)
+    else if let some cm := st.kitContextMenu then
+      if shell0.paletteOpen then
+        let filtered := st.kitPalette.filterItems (Ui.buildPaletteCatalog st)
+        let logH : Nat := max 1 (((max 0 rt.viewportDeviceRect.h).toNat * 120) / max 1 rt.wayland.scale120)
+        let pageRows := paletteMaxVisibleRows logH
+        let (kpNext, activated?, palConsumed) := st.kitPalette.onKey filtered sym nextMods isRepeat pageRows
+        if palConsumed then
+          let s1 := { st with kitPalette := kpNext, paletteOpen := kpNext.isOpen, paletteQuery := kpNext.query }
+          match activated? with
+          | some it => executePaletteItem s1 it
+          | none => onlyUi s1
+        else
+          onlyUi st none
+      else
+        let (nextCm, chosen?) := ContextMenu.onKey cm sym
+        let s1 := { st with kitContextMenu := nextCm }
+        match chosen? with
+        | some it => executeContextAction s1 it
+        | none => onlyUi s1
     else
       let filtered := st.kitPalette.filterItems (Ui.buildPaletteCatalog st)
     let logH : Nat := max 1 (((max 0 rt.viewportDeviceRect.h).toNat * 120) / max 1 rt.wayland.scale120)
@@ -1106,10 +1207,12 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
         onlyUi st none
 
   | .windowFocus false =>
+    let shellBlur := (projectFujiShell m.shellCtrl st).onBlurOrLeave
     let gBar' := st.gridScrollbar.onWindowBlur
     let sBar' := st.sidebarScrollbar.onWindowBlur
     let changed := gBar' != st.gridScrollbar || sBar' != st.sidebarScrollbar
     ({ m with
+       shellCtrl := shellBlur
        scrollOwner := 0
        ui := { st with
          modsHeld := 0
@@ -1360,7 +1463,9 @@ def main (args : List String) : IO UInt32 := do
         (fun rt => do
           let mut model := rt.app
           let mut dmg : Damage := none
-          let nowMs ← IO.monoMsNow
+          let rawNowMs ← IO.monoMsNow
+          let (shellNow, nowMs) := model.shellCtrl.stepClock rawNowMs
+          model := { model with shellCtrl := shellNow }
           let prevNowMs := model.ui.nowMs
           let gLim := (rt.scrollRegions.find? (·.id == Ui.idGridScroll)).map (·.limitY) |>.getD model.gridLimitSub
           let sLim := (rt.scrollRegions.find? (·.id == sidebarScrollId)).map (·.limitY) |>.getD model.sidebarLimitSub
@@ -1408,8 +1513,7 @@ def main (args : List String) : IO UInt32 := do
                 let scrollPx : Int := (min model.ui.scrollYSub gLim) / subPerPx
                 let viewH : Int := max 120 (vh - 97)
                 let scrollingUp := model.ui.scrollYSub < model.lastScrollYSub
-                let lookTop : Int := scrollPx - (if scrollingUp then 520 else 140)
-                let lookBot : Int := scrollPx + viewH + (if scrollingUp then 140 else 520)
+                let (lookTop, lookBot) := directionalPrefetchWindow scrollPx viewH scrollingUp
                 let startIdx := firstVisibleTileIdx cg.placed lookTop
                 let mut missing : Array (String × Nat × Nat) := #[]
                 for idx in [startIdx:cg.placed.size] do
@@ -1454,9 +1558,10 @@ def main (args : List String) : IO UInt32 := do
           let gDrag := rt.activeScrollbarDrag.any (·.regionId == Ui.idGridScroll)
           let sDrag := rt.activeScrollbarDrag.any (·.regionId == sidebarScrollId)
           let spinVis := (st.camera.busy || st.b2SyncBusy) && rt.windowFocused && st.sidebarOpen && st.viewerTileId.isNone
-          spinVis || st.gridScroll.coasting || st.sidebarScroll.coasting ||
-          st.gridScrollbar.needsAnimationTick (m.gridLimitSub > 0) st.nowMs gDrag ||
-          st.sidebarScrollbar.needsAnimationTick (m.sidebarLimitSub > 0) st.nowMs sDrag)
+          let gSb := if m.gridLimitSub > 0 then st.gridScrollbar else {}
+          let sSb := if m.sidebarLimitSub > 0 then st.sidebarScrollbar else {}
+          needsFrameFromShell st.gridScroll gSb st.nowMs gDrag false spinVis false false false ||
+          needsFrameFromShell st.sidebarScroll sSb st.nowMs sDrag false false false false false)
         (animationPeriodMs := fun rt =>
           let m := rt.app
           let st := m.ui

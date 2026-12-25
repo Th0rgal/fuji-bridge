@@ -1,4 +1,5 @@
 import FujiDesktop.State
+import LeanUI.Kit.Media
 /-!
 # FujiDesktop.GridLayout — Pure Lean 4 justified photo-row layout kernel (`0` FFI)
 
@@ -62,24 +63,13 @@ def layoutJustifiedGrid (tiles : List PhotoTile) (targetH gap containerW : Nat) 
   if containerW == 0 then []
   else go tiles 0 0 []
 
-/-- Binary-search helper over a `y`-monotone array of `PlacedTile`s: finds the smallest index
-    in `[lo, hi]` whose tile bottom (`y + h`) reaches `minBottomY`. -/
-def firstVisibleTileIdxAux (tiles : Array PlacedTile) (minBottomY : Int)
-    (lo hi : Nat) : Nat :=
-  if _h : lo < hi then
-    let mid := lo + (hi - lo) / 2
-    let p := tiles[mid]!
-    if ((p.y + p.h : Nat) : Int) < minBottomY then
-      firstVisibleTileIdxAux tiles minBottomY (mid + 1) hi
-    else
-      firstVisibleTileIdxAux tiles minBottomY lo mid
-  else
-    lo
-termination_by hi - lo
-decreasing_by all_goals omega
+/-- Tile bottoms (`y + h`) for `LeanUI.Kit.Media.firstVisibleByBottom`. -/
+def tileBottoms (tiles : Array PlacedTile) : Array Int :=
+  tiles.map fun p => (p.y : Int) + (p.h : Int)
 
-/-- O(log N) lower bound for the first visible tile in a `y`-monotone `PlacedTile` array. -/
+/-- O(log N) lower bound for the first visible tile in a `y`-monotone `PlacedTile` array.
+Shared with Folio via `LeanUI.Kit.Media.firstVisibleByBottom` (Wave R1). -/
 def firstVisibleTileIdx (tiles : Array PlacedTile) (minBottomY : Int) : Nat :=
-  firstVisibleTileIdxAux tiles minBottomY 0 tiles.size
+  LeanUI.Kit.Media.firstVisibleByBottom (tileBottoms tiles) minBottomY
 
 end FujiDesktop
