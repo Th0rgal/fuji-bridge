@@ -234,18 +234,10 @@ def syncSelectionFields (s : FujiState) (sel : LeanUI.Kit.SelectionState Nat) : 
     selectedIds := sel.selected
     lastSelectedId := sel.anchor.orElse (fun _ => sel.primary) }
 
-/-- Zero the grid offset and coasting while keeping the configured touchpad/wheel gain. -/
+/-- Zero the grid offset and coasting while keeping the configured touchpad/wheel gain
+(`limitPx` included — `ScrollPhysics.resetKeepingGain`, Wave R1). -/
 def resetGridScroll (sp : LeanUI.Kit.AppShell.ScrollPhysics) : LeanUI.Kit.AppShell.ScrollPhysics :=
-  { sp with
-    offsetPx := 0
-    limitPx := 0
-    remSub := 0
-    velPxPerMs := 0.0
-    prevVelPxPerMs := 0.0
-    prevFlickMs := 0
-    lastEventMs := 0
-    coasting := false
-    brakeCaptured := false }
+  LeanUI.Kit.AppShell.ScrollPhysics.resetKeepingGain sp
 
 def reduce (s : FujiState) (ev : UiEvent) : FujiState :=
   match ev with

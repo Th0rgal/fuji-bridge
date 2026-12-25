@@ -2,6 +2,7 @@ import FujiDesktop.Theme
 import FujiDesktop.State
 import FujiDesktop.GridLayout
 import LeanUI.Spec.SelectionSpec
+import LeanUI.Spec.VirtualMediaSpec
 /-!
 # FujiDesktop.Spec — Kernel-checked UI contracts (`0 sorryAx`, `0 native_decide`)
 
@@ -118,25 +119,13 @@ theorem layoutRow_non_overlapping (tiles : List PhotoTile) (y targetH gap contai
   intro a b hab
   omega
 
-theorem firstVisibleTileIdxAux_le_hi (tiles : Array PlacedTile) (minBottomY : Int)
-    (lo hi : Nat) (h : lo ≤ hi) :
-    firstVisibleTileIdxAux tiles minBottomY lo hi ≤ hi := by
-  unfold firstVisibleTileIdxAux
-  split
-  · next hlt =>
-    dsimp only
-    split
-    · exact firstVisibleTileIdxAux_le_hi tiles minBottomY _ hi (by omega)
-    · have := firstVisibleTileIdxAux_le_hi tiles minBottomY lo (lo + (hi - lo) / 2) (by omega)
-      omega
-  · exact h
-termination_by hi - lo
-decreasing_by all_goals omega
-
 /-- Binary search for the first visible tile never exceeds `tiles.size`. -/
 theorem firstVisibleTileIdx_le_size (tiles : Array PlacedTile) (minBottomY : Int) :
-    firstVisibleTileIdx tiles minBottomY ≤ tiles.size :=
-  firstVisibleTileIdxAux_le_hi tiles minBottomY 0 tiles.size (Nat.zero_le _)
+    firstVisibleTileIdx tiles minBottomY ≤ tiles.size := by
+  unfold firstVisibleTileIdx tileBottoms
+  simpa [Array.size_map] using
+    LeanUI.Spec.VirtualMediaSpec.firstVisibleByBottom_le_size
+      (tiles.map fun p => (p.y : Int) + (p.h : Int)) minBottomY
 
 /-- Toggling Auto-Sync twice restores the exact state. -/
 theorem toggleAutoSync_involution (s : FujiState) :
