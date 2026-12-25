@@ -167,6 +167,15 @@ inductive BgUpdate where
   | b2Busy (busy : Bool)
   | thumbsLoaded
 
+private def readRgbaFile (path : String) (w h : Nat) : IO (Option RasterImage) := do
+  if path.isEmpty || w == 0 || h == 0 then return none
+  try
+    let bytes ← IO.FS.readBinFile path
+    if bytes.size < w * h * 4 then return none
+    return some ({ width := w, height := h, rgba := bytes, generation := 1 } : RasterImage)
+  catch _ =>
+    return none
+
 private def loadRgbaIntoBank (bankRef : IO.Ref TwoTierImageBank) (path : String) (w h : Nat)
     (isViewer : Bool := false) : IO Bool := do
   if path.isEmpty || w == 0 || h == 0 then return false
@@ -175,35 +184,44 @@ private def loadRgbaIntoBank (bankRef : IO.Ref TwoTierImageBank) (path : String)
     if cur.hasViewer path then return true
   else
     if cur.hasThumb path then return true
-  try
-    let bytes ← IO.FS.readBinFile path
-    if bytes.size < w * h * 4 then return false
-    let img : RasterImage := { width := w, height := h, rgba := bytes, generation := 1 }
+  match ← readRgbaFile path w h with
+  | some img =>
     bankRef.modify fun b =>
       if isViewer then (b.putViewer path img).1
       else (b.putThumb path img).1
     return true
-  catch _ =>
-    return false
+  | none => return false
+
+/-- Decode a prefetch batch off-thread, then commit it with one `putThumbsBatch` (one sheet CoW). -/
+private def loadThumbBatchIntoBank (bankRef : IO.Ref TwoTierImageBank)
+    (batch : List (String × Nat × Nat)) : IO Bool := do
+  let mut loaded : Array (String × RasterImage) := #[]
+  for (path, w, h) in batch do
+    if let some img ← readRgbaFile path w h then
+      loaded := loaded.push (path, img)
+  if loaded.isEmpty then return false
+  bankRef.modify fun b => b.putThumbsBatch loaded
+  return true
 
 private def attachThumbsToTiles (bankRef : IO.Ref TwoTierImageBank) (tiles : List PhotoTile) : IO (List PhotoTile) := do
-  let mut out : Array PhotoTile := #[]
-  let mut loaded := 0
+  let mut pending : Array (String × Nat × Nat) := #[]
   for t in tiles do
-    if loaded < 64 && !t.thumbPath.isEmpty && t.thumbW > 0 && t.thumbH > 0 then
-      let ok ← loadRgbaIntoBank bankRef t.thumbPath t.thumbW t.thumbH false
-      if ok then loaded := loaded + 1
-      out := out.push { t with texId := if ok then some 0 else none }
-    else
-      out := out.push t
-  return out.toList
+    if pending.size < 96 && !t.thumbPath.isEmpty && t.thumbW > 0 && t.thumbH > 0 then
+      pending := pending.push (t.thumbPath, t.thumbW, t.thumbH)
+  let _ ← loadThumbBatchIntoBank bankRef pending.toList
+  let bank ← bankRef.get
+  return tiles.map fun t =>
+    if !t.thumbPath.isEmpty && bank.hasThumb t.thumbPath then { t with texId := some 0 } else t
 
 private def attachThumbsToRecipes (bankRef : IO.Ref TwoTierImageBank) (rs : List RecipeGroup) : IO (List RecipeGroup) := do
-  let mut out : Array RecipeGroup := #[]
-  for r in rs do
-    let ok ← loadRgbaIntoBank bankRef r.thumbPath r.thumbW r.thumbH false
-    out := out.push { r with texId := if ok then some 0 else none }
-  return out.toList
+  let pending := rs.filterMap fun r =>
+    if !r.thumbPath.isEmpty && r.thumbW > 0 && r.thumbH > 0 then
+      some (r.thumbPath, r.thumbW, r.thumbH)
+    else none
+  let _ ← loadThumbBatchIntoBank bankRef pending
+  let bank ← bankRef.get
+  return rs.map fun r =>
+    if !r.thumbPath.isEmpty && bank.hasThumb r.thumbPath then { r with texId := some 0 } else r
 
 private def pushUpdate (qRef : IO.Ref (Array BgUpdate)) (notify : IO Unit) (u : BgUpdate) : IO Unit := do
   qRef.modify (·.push u)
@@ -391,10 +409,7 @@ private def spawnCommand (cmd : BgCommand) (qRef : IO.Ref (Array BgUpdate))
       | .ok msg => pushUpdate qRef notify (.message msg)
       | .error err => pushUpdate qRef notify (.message s!"Open folder: {err}")
     | .loadThumbs batch =>
-      let mut anyLoaded := false
-      for (path, w, h) in batch do
-        let ok ← loadRgbaIntoBank bankRef path w h false
-        if ok then anyLoaded := true
+      let anyLoaded ← loadThumbBatchIntoBank bankRef batch
       if anyLoaded then
         pushUpdate qRef notify .thumbsLoaded
 
@@ -712,7 +727,7 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
     else onlyUi s
 
   match ev with
-  | .time ms => ({ m with lastEventMs := ms, ui := { st with nowMs := ms.toNat } }, none)
+  | .time ms => ({ m with lastEventMs := ms }, none)
   | .text txt =>
     if st.kitContextMenu.isSome then (m, none)
     else if st.kitPalette.isOpen then
@@ -928,7 +943,7 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
 
   | .scroll x _ _ dy =>
     let isFinger := rt.wayland.axisSource == 1 || rt.wayland.axisSource == 2
-    let nowMs := max st.nowMs m.lastEventMs.toNat
+    let nowMs := st.nowMs
     let ctrlOrSuper := (st.modsHeld &&& 0x0A) != 0
     if st.kitContextMenu.isSome then (m, none)
     else if st.kitPalette.isOpen then
@@ -968,7 +983,7 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
       else ({ m with ui := nextSt, scrollOwner := 1, gridLimitSub := limit }, none)
 
   | .scrollStop isFinger =>
-    let nowMs := max st.nowMs m.lastEventMs.toNat
+    let nowMs := st.nowMs
     let modalOpen := st.kitContextMenu.isSome || st.kitPalette.isOpen || st.viewerTileId.isSome
     let gNext := st.gridScroll.onScrollStop (isFinger && !modalOpen && m.scrollOwner == 1) nowMs
     let sNext := st.sidebarScroll.onScrollStop (isFinger && !modalOpen && m.scrollOwner == 2) nowMs
@@ -976,7 +991,7 @@ private def handleEvent (rt : Runtime.RuntimeState LiveModel) (m : LiveModel) (e
     ({ m with ui := nextSt, scrollOwner := 0 }, if gNext.coasting || sNext.coasting then some vp else none)
 
   | .scrollTo regId off =>
-    let nowMs := max st.nowMs m.lastEventMs.toNat
+    let nowMs := st.nowMs
     if regId == sidebarScrollId then
       let lim := (rt.scrollRegions.find? (·.id == sidebarScrollId)).map (·.limitY) |>.getD m.sidebarLimitSub
       let sp' := st.sidebarScroll.setOffsetSub lim off
@@ -1298,7 +1313,7 @@ def main (args : List String) : IO UInt32 := do
     let rt0 ← Runtime.openWindowRuntime rcfg "fuji-bridge" initModel
     let extraFonts ← openExtraFonts
     let qRef ← IO.mkRef (#[] : Array BgUpdate)
-    let bankRef ← IO.mkRef (TwoTierImageBank.create 256 8 256)
+    let bankRef ← IO.mkRef (TwoTierImageBank.create 96 8 256)
     let gridCacheRef ← IO.mkRef ({} : GridCacheEntry)
     let sidebarCacheRef ← IO.mkRef ({} : SidebarCacheEntry)
     let thumbBatchInFlight ← IO.mkRef false
@@ -1310,8 +1325,9 @@ def main (args : List String) : IO UInt32 := do
       Runtime.runWindow rt0
         handleEvent
         (fun rt => do
-          let bank ← bankRef.get
-          let curStore := bank.toImageStore (activeViewerImageKey rt.app.ui)
+          let (curStore, bank) ← bankRef.modifyGet fun b =>
+            let (store, b') := b.takeImageStore (activeViewerImageKey rt.app.ui)
+            ((store, b'), b')
           let (vw, _) := currentViewportLogical rt
           let sh : ShellLayoutState := { rt.app.ui.shellLayout with sidebarVisible := rt.app.ui.sidebarOpen }
           let mainW : Int := max 240 (vw - sh.effectiveSidebarWidthPx)
@@ -1407,11 +1423,12 @@ def main (args : List String) : IO UInt32 := do
                   let batch := missing.toList
                   let _ ← IO.asTask (prio := .dedicated) do
                     try
-                      let mut anyLoaded := false
+                      let mut loaded : Array (String × RasterImage) := #[]
                       for (path, w, h) in batch do
-                        let ok ← loadRgbaIntoBank bankRef path w h false
-                        if ok then anyLoaded := true
-                      if anyLoaded then
+                        if let some img ← readRgbaFile path w h then
+                          loaded := loaded.push (path, img)
+                      if !loaded.isEmpty then
+                        bankRef.modify fun b => b.putThumbsBatch loaded
                         pushUpdate qRef notify .thumbsLoaded
                     finally
                       thumbBatchInFlight.set false
@@ -1423,8 +1440,9 @@ def main (args : List String) : IO UInt32 := do
           let ups ← qRef.modifyGet (fun arr => (arr, #[]))
           let nextUi := if ups.isEmpty then model.ui else ups.foldl applyUpdate model.ui
           if !ups.isEmpty then dmg := some rt.viewportDeviceRect
-          let bank ← bankRef.get
-          let nextStore := bank.toImageStore (activeViewerImageKey nextUi)
+          let nextStore ← bankRef.modifyGet fun b =>
+            let (store, b') := b.takeImageStore (activeViewerImageKey nextUi)
+            (store, b')
           return ({ model with ui := nextUi, currentImages := nextStore }, dmg))
         (fun _ => true)
         (fun _ _ _ => none)

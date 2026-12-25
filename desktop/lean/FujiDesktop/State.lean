@@ -165,7 +165,8 @@ structure FujiState where
   backups : List BackupEntry := []
   diagLines : List String := []
   scrollYSub : Nat := 0
-  gridScroll : LeanUI.Kit.AppShell.ScrollPhysics := {}
+  gridScroll : LeanUI.Kit.AppShell.ScrollPhysics :=
+    { touchpadGainNum := 230, wheelGainNum := 380 }
   sidebarScroll : LeanUI.Kit.AppShell.ScrollPhysics := {}
   gridScrollbar : LeanUI.Kit.AppShell.OverlayScrollbarState := {}
   sidebarScrollbar : LeanUI.Kit.AppShell.OverlayScrollbarState := {}
@@ -233,15 +234,28 @@ def syncSelectionFields (s : FujiState) (sel : LeanUI.Kit.SelectionState Nat) : 
     selectedIds := sel.selected
     lastSelectedId := sel.anchor.orElse (fun _ => sel.primary) }
 
+/-- Zero the grid offset and coasting while keeping the configured touchpad/wheel gain. -/
+def resetGridScroll (sp : LeanUI.Kit.AppShell.ScrollPhysics) : LeanUI.Kit.AppShell.ScrollPhysics :=
+  { sp with
+    offsetPx := 0
+    limitPx := 0
+    remSub := 0
+    velPxPerMs := 0.0
+    prevVelPxPerMs := 0.0
+    prevFlickMs := 0
+    lastEventMs := 0
+    coasting := false
+    brakeCaptured := false }
+
 def reduce (s : FujiState) (ev : UiEvent) : FujiState :=
   match ev with
   | .switchPage p =>
     { s with page := p, paletteOpen := false, kitPalette := s.kitPalette.close, kitContextMenu := none,
-             scrollYSub := 0, gridScroll := {} }
+             scrollYSub := 0, gridScroll := resetGridScroll s.gridScroll }
   | .switchTab t =>
-    syncSelectionFields { s with tab := t, kitContextMenu := none, scrollYSub := 0, gridScroll := {} } {}
+    syncSelectionFields { s with tab := t, kitContextMenu := none, scrollYSub := 0, gridScroll := resetGridScroll s.gridScroll } {}
   | .setFormat f => { s with format := f }
-  | .setFilter f => { s with filter := f, scrollYSub := 0, gridScroll := {} }
+  | .setFilter f => { s with filter := f, scrollYSub := 0, gridScroll := resetGridScroll s.gridScroll }
   | .toggleTheme =>
     { s with theme := s.theme.toggle }
   | .toggleSidebar => { s with sidebarOpen := !s.sidebarOpen }
